@@ -9,6 +9,7 @@
 #   rexo ws [NAME]                                           open a project workspace
 #   rexo dash                                                live agent board
 #   rexo check | reload                                      validate / reload the Rex config
+#   rexo --version                                           git commit of this rex-orchestrator checkout
 #
 # The Rex keys use these when the app can't show prompts in its command
 # palette: they open `rexo --hold ...` in a floating terminal.
@@ -26,8 +27,16 @@ done
 root=$(cd "$(dirname "$self")/.." && pwd -P)
 
 usage() {
-  sed -n '2,14p' "$self" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "$self" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
+}
+
+# The commit this checkout is at, marked -dirty if tracked files have changed.
+version() {
+  commit=$(git -C "$root" rev-parse --short HEAD 2>/dev/null) ||
+    die "--version: $root isn't a git checkout"
+  git -C "$root" diff --quiet HEAD -- 2>/dev/null || commit=$commit-dirty
+  echo "rexo $commit"
 }
 
 die() {
@@ -228,6 +237,7 @@ case $cmd in
   dash|dashboard) exec rex do "$root/scripts/dashboard.lua" ;;
   check) exec rex config check ;;
   reload) rex config check >/dev/null && exec rex config reload ;;
+  --version) version ;;
   ""|-h|--help|help) usage ;;
   *) echo "rexo: unknown command $cmd" >&2; usage 2 >&2 ;;
 esac

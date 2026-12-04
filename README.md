@@ -20,6 +20,11 @@ it's safe to run again.
 
 After editing anything in `config/`, run `rexo reload`. Rex doesn't watch the file.
 
+`rexo --version` prints the git commit of the checkout `rexo` runs from, e.g. `rexo 7a0cbef`,
+with `-dirty` added when tracked files have uncommitted changes. The installed `rexo` and the
+live config are the same checkout, so this is the version Rex is running (as of the last
+`rexo reload`).
+
 > **Where the questions appear.** `alt+cmd+a`, `alt+cmd+j`, `alt+cmd+o` and "Agent: Finish…"
 > ask in the app's command palette when the app supports prompts (`rex.ui`). The current
 > Stable app (1.0.0, build 2275) doesn't: the server answers "unsupported". Settings → Server →
