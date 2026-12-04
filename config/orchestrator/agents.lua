@@ -62,10 +62,25 @@ end
 
 -- Every remembered agent, with its current state, most urgent first.
 local function list_agents()
-  local windows = util.windows()
+  local windows, by_label = util.windows()
+  local agents = load_agents()
+  local rebound = false
   local out = {}
-  for _, a in ipairs(load_agents()) do
+  for _, a in ipairs(agents) do
     local w = windows[a.id]
+    if w == nil then
+      -- A restored session (after the Rex server restarts) keeps tab and
+      -- pane labels but may not keep IDs. Find the agent's tab by its label
+      -- and remember the new IDs.
+      local found = by_label[settings.window_prefix .. a.slug]
+      if found and found.labelled.agent then
+        a.id = found.window_id
+        a.session_id = found.session_id
+        a.agent_block = found.labelled.agent
+        a.shell_block = found.labelled.shell
+        w, rebound = found, true
+      end
+    end
     local entry = {}
     for k, v in pairs(a) do entry[k] = v end
     if w == nil then
@@ -84,6 +99,7 @@ local function list_agents()
     entry.live = (w ~= nil)
     table.insert(out, entry)
   end
+  if rebound then save_agents(agents) end
   table.sort(out, function(x, y)
     local px, py = PRIORITY[x.state] or 9, PRIORITY[y.state] or 9
     if px ~= py then return px < py end
