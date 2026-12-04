@@ -421,12 +421,9 @@ rex.action{
       end
     end
 
-    if a.live then
-      util.attach(ctx, a.session_id)
-      local _, err = rex.session.close_window{ session_id = a.session_id, window_id = a.id }
-      if err ~= nil then error(err, 0) end
-    end
-
+    -- Clean up first and close the tab last: when the agent finishes itself
+    -- (rexo finish from its own shell), closing the tab ends the request,
+    -- and the server stops the action there.
     if remove then
       if present then
         util.run({ "git", "-C", a.repo, "worktree", "remove", a.worktree })
@@ -434,6 +431,12 @@ rex.action{
         util.try({ "git", "-C", a.repo, "worktree", "prune" })
       end
       forget(a.id)
+    end
+
+    if a.live then
+      util.attach(ctx, a.session_id)
+      local _, err = rex.session.close_window{ session_id = a.session_id, window_id = a.id }
+      if err ~= nil then error(err, 0) end
     end
     return { id = a.id, slug = a.slug, branch = a.branch, worktree_removed = remove }
   end,
