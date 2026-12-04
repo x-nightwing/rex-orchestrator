@@ -1,0 +1,233 @@
+#!/bin/sh
+# rexo: the terminal side of the rex-orchestrator actions.
+#
+#   rexo agent [--repo DIR] [--base REF] [--focus] [TASK...]   start an agent (asks for what's missing)
+#   rexo agents                                              list agents and their state
+#   rexo jump                                                choose an agent to go to
+#   rexo next                                                go to the agent that needs you
+#   rexo finish [AGENT] [--keep-worktree | --ask]            close an agent (and its worktree)
+#   rexo ws [NAME]                                           open a project workspace
+#   rexo dash                                                live agent board
+#   rexo check | reload                                      validate / reload the Rex config
+#
+# The Rex keys use these when the app can't show prompts in its command
+# palette: they open `rexo --hold ...` in a floating terminal.
+set -eu
+
+# Find the repo, following the symlink install.sh puts on PATH.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+root=$(cd "$(dirname "$self")/.." && pwd -P)
+
+usage() {
+  sed -n '2,14p' "$self" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+die() {
+  echo "rexo: $*" >&2
+  exit 2
+}
+
+# In a floating terminal (--hold), wait so a message can be read.
+pause() {
+  if [ "${REXO_HOLD:-}" = 1 ]; then
+    printf '\nPress Return to close. ' >/dev/tty
+    read -r _ </dev/tty || true
+  fi
+}
+
+# --hold: run the rest, and if it fails, keep the terminal open.
+if [ "${1:-}" = "--hold" ]; then
+  shift
+  REXO_HOLD=1
+  export REXO_HOLD
+  "$self" "$@" && exit 0
+  status=$?
+  printf '\nrexo %s failed.' "${1:-}" >/dev/tty
+  pause
+  exit "$status"
+fi
+
+# ask PROMPT: read a line from the terminal and print it.
+ask() {
+  printf '%s' "$1" >/dev/tty
+  read -r answer </dev/tty || return 1
+  printf '%s\n' "$answer"
+}
+
+# menu TITLE [other]: choose one of the "id<TAB>label" lines on stdin and
+# print its id. With "other", typed text that isn't a number is accepted as
+# the answer. Returns 1 when cancelled, 2 on a bad choice.
+menu() {
+  title=$1 other=${2:-}
+  list=$(cat)
+  if [ -z "$list" ] && [ -z "$other" ]; then
+    echo "Nothing to choose from." >&2
+    return 2
+  fi
+  {
+    printf '%s\n\n' "$title"
+    [ -z "$list" ] || printf '%s\n' "$list" | awk -F '\t' '{ printf "  %2d  %s\n", NR, $2 }'
+    if [ -n "$other" ]; then
+      printf '\nNumber, or a path (empty to cancel): '
+    else
+      printf '\nNumber (empty to cancel): '
+    fi
+  } >/dev/tty
+  read -r n </dev/tty || return 1
+  case $n in
+    '') return 1 ;;
+    *[!0-9]*)
+      [ -n "$other" ] || { echo "Not a number: $n" >&2; return 2; }
+      printf '%s\n' "$n"
+      return 0
+      ;;
+  esac
+  printf '%s\n' "$list" | awk -F '\t' -v n="$n" 'NR == n { print $1; found = 1 } END { exit !found }' ||
+    { echo "There's no item $n." >&2; return 2; }
+}
+
+# After a menu: a cancel exits quietly, a bad choice exits with an error.
+cancelled() {
+  [ "$1" -eq 1 ] && exit 0
+  exit 1
+}
+
+# Ask the app to show a session. The app only takes this from the CLI when
+# its Remote Control setting is on.
+switch_to() {
+  rex do session.select "session_id=$1" >/dev/null 2>&1 && return 0
+  echo "It's in another session. Press cmd+k to switch to it."
+  echo "(With Remote Control on, in Rex Settings > General, rexo switches for you.)"
+  pause
+}
+
+# Show the result of agent_show / agent_next / agent_jump.
+after_show() {
+  [ -n "$1" ] && [ "$1" != null ] || return 1
+  printf '%s\n' "$1" | jq -r '"\(.slug): \(.state)"'
+  if [ "$(printf '%s\n' "$1" | jq -r '.other_session')" = true ]; then
+    switch_to "$(printf '%s\n' "$1" | jq -r '.session_id')"
+  fi
+}
+
+agent_menu_lines() {
+  rex do agent_status | jq -r --arg filter "$1" '.agents[]
+    | select($filter == "all" or .live)
+    | "\(.id)\t\(.state + (if .detail then ": " + .detail else "" end) | .[0:28])  \(.slug)  (\(.repo | split("/") | last))"'
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+
+case $cmd in
+  agent)
+    repo="" base="" focus=""
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --repo) repo=$2; shift 2 ;;
+        --base) base=$2; shift 2 ;;
+        --focus) focus=true; shift ;;
+        --) shift; break ;;
+        -*) die "agent: unknown option $1" ;;
+        *) break ;;
+      esac
+    done
+    task="$*"
+    [ -n "$repo" ] || repo=$(git rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -z "$repo" ]; then
+      [ -t 0 ] || die "agent: not in a git repository; pass --repo DIR"
+      repo=$(rex do workspace_list | jq -r '.projects[] | select(.git) | "\(.dir)\t\(.name)  \(.dir)"' |
+        menu "Start an agent in which repository?" other) || cancelled $?
+      case $repo in "~") repo=$HOME ;; "~/"*) repo=$HOME/${repo#"~/"} ;; esac
+    fi
+    if [ -z "$task" ]; then
+      [ -t 0 ] || die 'agent: give the task, e.g. rexo agent "fix the flaky login test"'
+      printf 'New agent in %s\n' "$(basename "$repo")" >/dev/tty
+      task=$(ask 'What should it do? (empty to cancel)
+> ') || exit 0
+      [ -n "$task" ] || exit 0
+    fi
+    args=$(jq -n --arg task "$task" --arg repo "$repo" --arg base "$base" --arg focus "$focus" \
+      '{task: $task, repo: $repo}
+       + (if $base != "" then {base: $base} else {} end)
+       + (if $focus != "" then {focus: true} else {} end)')
+    rex do agent_new --args "$args" |
+      jq -r '"started \(.slug) on \(.branch)\n  worktree \(.worktree)"'
+    if [ "${REXO_HOLD:-}" = 1 ]; then sleep 1; fi
+    ;;
+
+  agents|ls)
+    rex do agent_status |
+      jq -r '.agents[] | [.state + (if .detail then ":" + .detail else "" end), .slug, (.repo | split("/") | last), .task] | @tsv' |
+      column -t -s "$(printf '\t')"
+    ;;
+
+  jump)
+    id=$(agent_menu_lines live | menu "Go to which agent?") || cancelled $?
+    after_show "$(rex do agent_show --args "$(jq -n --arg id "$id" '{id: $id}')")"
+    ;;
+
+  next)
+    out=$(rex do agent_next --args '{"pick": false}')
+    if ! after_show "$out"; then
+      echo "No agent needs you right now."
+      if [ -t 0 ]; then exec "$self" jump; fi
+    fi
+    ;;
+
+  finish)
+    mode="" id=""
+    for a in "$@"; do
+      case $a in
+        --keep-worktree) mode=keep ;;
+        --ask) mode=ask ;;
+        -*) die "finish: unknown option $a" ;;
+        *) id=$a ;;
+      esac
+    done
+    if [ -z "$id" ]; then
+      [ -t 0 ] || die "finish: name the agent, e.g. rexo finish fix-login"
+      id=$(agent_menu_lines all | menu "Finish which agent?") || cancelled $?
+      [ -n "$mode" ] || mode=ask
+    fi
+    if [ "$mode" = ask ]; then
+      ans=$(ask 'Also remove its worktree? Its branch is kept. [Y/n] ') || exit 0
+      case $ans in [nN]*) mode=keep ;; *) mode=remove ;; esac
+    fi
+    keep=false
+    [ "$mode" = keep ] && keep=true
+    out=$(rex do agent_finish --args "$(jq -n --arg id "$id" --argjson keep "$keep" '{id: $id, remove_worktree: ($keep | not)}')")
+    printf '%s\n' "$out" |
+      jq -r '"finished \(.slug)" + (if .worktree_removed then "; removed its worktree" else "; kept its worktree" end) + ", kept branch \(.branch)"'
+    if [ "${REXO_HOLD:-}" = 1 ]; then sleep 1; fi
+    ;;
+
+  ws|workspace)
+    name=${1:-}
+    if [ -z "$name" ]; then
+      [ -t 0 ] || die "ws: name the project, e.g. rexo ws my-app"
+      name=$(rex do workspace_list |
+        jq -r '.projects[] | "\(.name)\t\(.name)  \(.dir)\(if .open then "  (open)" else "" end)"' |
+        menu "Open which project?") || cancelled $?
+    fi
+    out=$(rex do workspace_open --args "$(jq -n --arg n "$name" '{name: $n}')")
+    printf '%s\n' "$out" | jq -r 'if .created then "opened \(.name)" else "\(.name) is already open" end'
+    if [ "$(printf '%s\n' "$out" | jq -r '.other_session')" = true ]; then
+      switch_to "$(printf '%s\n' "$out" | jq -r '.session_id')"
+    fi
+    ;;
+
+  dash|dashboard) exec rex do "$root/scripts/dashboard.lua" ;;
+  check) exec rex config check ;;
+  reload) rex config check >/dev/null && exec rex config reload ;;
+  ""|-h|--help|help) usage ;;
+  *) echo "rexo: unknown command $cmd" >&2; usage 2 >&2 ;;
+esac
