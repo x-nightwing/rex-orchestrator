@@ -2,10 +2,13 @@
 # rexo: the terminal side of the rex-orchestrator actions.
 #
 #   rexo agent [--repo DIR] [--base REF] [--focus] [TASK...]   start an agent (asks for what's missing)
-#   rexo agents                                              list agents and their state
+#   rexo team [--repo DIR] [--base REF] [--focus] [TASK...]    start a team: master, implementer, tester, reviewer
+#   rexo tell ROLE [MESSAGE...]                              message a teammate (from a team agent's pane;
+#                                                            reads the message from stdin if not given)
+#   rexo agents                                              list agents (and team members) and their state
 #   rexo jump                                                choose an agent to go to
 #   rexo next                                                go to the agent that needs you
-#   rexo finish [AGENT] [--keep-worktree | --ask]            close an agent (and its worktree)
+#   rexo finish [AGENT|TEAM] [--keep-worktree | --ask]       close an agent or team (and its worktree)
 #   rexo ws [NAME]                                           open a project workspace
 #   rexo dash                                                live agent board
 #   rexo check | reload                                      validate / reload the Rex config
@@ -27,7 +30,7 @@ done
 root=$(cd "$(dirname "$self")/.." && pwd -P)
 
 usage() {
-  sed -n '2,15p' "$self" | sed 's/^# \{0,1\}//'
+  sed -n '2,18p' "$self" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -121,23 +124,30 @@ switch_to() {
 # Show the result of agent_show / agent_next / agent_jump.
 after_show() {
   [ -n "$1" ] && [ "$1" != null ] || return 1
-  printf '%s\n' "$1" | jq -r '"\(.slug): \(.state)"'
+  printf '%s\n' "$1" | jq -r '"\(.key // .slug): \(.state)"'
   if [ "$(printf '%s\n' "$1" | jq -r '.other_session')" = true ]; then
     switch_to "$(printf '%s\n' "$1" | jq -r '.session_id')"
   fi
 }
 
+# "id<TAB>label" menu lines. live: each running agent and team member, to go
+# to. all: each agent and team once, running or not, to finish.
 agent_menu_lines() {
-  rex do agent_status | jq -r --arg filter "$1" '.agents[]
-    | select($filter == "all" or .live)
-    | "\(.id)\t\(.state + (if .detail then ": " + .detail else "" end) | .[0:28])  \(.slug)  (\(.repo | split("/") | last))"'
+  rex do agent_status | jq -r --arg filter "$1" '
+    def line($id; $name): "\($id)\t\(.state + (if .detail then ": " + .detail else "" end) | .[0:28])  \($name)  (\(.repo | split("/") | last))";
+    if $filter == "all" then
+      reduce .agents[] as $a ([]; if any(.[]; .id == $a.id) then . else . + [$a] end)
+      | .[] | line(.slug; .slug + (if .role then " (team)" else "" end))
+    else
+      .agents[] | select(.live) | line(.key; .key)
+    end'
 }
 
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 
 case $cmd in
-  agent)
+  agent|team)
     repo="" base="" focus=""
     while [ $# -gt 0 ]; do
       case $1 in
@@ -145,21 +155,23 @@ case $cmd in
         --base) base=$2; shift 2 ;;
         --focus) focus=true; shift ;;
         --) shift; break ;;
-        -*) die "agent: unknown option $1" ;;
+        -*) die "$cmd: unknown option $1" ;;
         *) break ;;
       esac
     done
     task="$*"
     [ -n "$repo" ] || repo=$(git rev-parse --show-toplevel 2>/dev/null || true)
     if [ -z "$repo" ]; then
-      [ -t 0 ] || die "agent: not in a git repository; pass --repo DIR"
+      [ -t 0 ] || die "$cmd: not in a git repository; pass --repo DIR"
+      what="an agent"
+      [ "$cmd" = agent ] || what="a team"
       repo=$(rex do workspace_list | jq -r '.projects[] | select(.git) | "\(.dir)\t\(.name)  \(.dir)"' |
-        menu "Start an agent in which repository?" other) || cancelled $?
+        menu "Start $what in which repository?" other) || cancelled $?
       case $repo in "~") repo=$HOME ;; "~/"*) repo=$HOME/${repo#"~/"} ;; esac
     fi
     if [ -z "$task" ]; then
-      [ -t 0 ] || die 'agent: give the task, e.g. rexo agent "fix the flaky login test"'
-      printf 'New agent in %s\n' "$(basename "$repo")" >/dev/tty
+      [ -t 0 ] || die "$cmd: give the task, e.g. rexo $cmd \"fix the flaky login test\""
+      printf 'New %s in %s\n' "$cmd" "$(basename "$repo")" >/dev/tty
       task=$(ask 'What should it do? (empty to cancel)
 > ') || exit 0
       [ -n "$task" ] || exit 0
@@ -168,15 +180,31 @@ case $cmd in
       '{task: $task, repo: $repo}
        + (if $base != "" then {base: $base} else {} end)
        + (if $focus != "" then {focus: true} else {} end)')
-    rex do agent_new --args "$args" |
-      jq -r '"started \(.slug) on \(.branch)\n  worktree \(.worktree)"'
+    rex do "${cmd}_new" --args "$args" |
+      jq -r '"started \(if .members then "team " else "" end)\(.slug) on \(.branch)\n  worktree \(.worktree)"'
     if [ "${REXO_HOLD:-}" = 1 ]; then sleep 1; fi
     ;;
 
   agents|ls)
     rex do agent_status |
-      jq -r '.agents[] | [.state + (if .detail then ":" + .detail else "" end), .slug, (.repo | split("/") | last), .task] | @tsv' |
+      jq -r '.agents[] | [.state + (if .detail then ":" + .detail else "" end), .key, (.repo | split("/") | last), .task] | @tsv' |
       column -t -s "$(printf '\t')"
+    ;;
+
+  tell)
+    [ $# -gt 0 ] || die 'tell: name the teammate, e.g. rexo tell master "tests pass"'
+    to=$1
+    shift
+    if [ $# -gt 0 ]; then
+      message="$*"
+    elif [ ! -t 0 ]; then
+      message=$(cat)
+    else
+      die "tell: give the message after the role, or on stdin"
+    fi
+    out=$(rex do team_tell --args "$(jq -n --arg to "$to" --arg m "$message" '{to: $to, message: $m}')")
+    printf '%s\n' "$out" | jq -r '"sent to \(.to)" +
+      (if .state == "working" then " (it is busy, and will read it when it finishes its current step)" else "" end)'
     ;;
 
   jump)

@@ -6,11 +6,16 @@
 -- and these actions read the same state to find the agent that needs you.
 --
 -- Agents are remembered in ~/.local/state/rex-orchestrator/agents.json, so
--- their worktrees can still be cleaned up after their tabs are closed.
+-- their worktrees can still be cleaned up after their tabs are closed. A
+-- team (teams.lua) is one record there with several members, one per pane.
+--
+-- The module returns the pieces teams.lua builds on.
 
 local util = require("orchestrator.util")
 local settings = require("orchestrator.settings")
 local projects = require("projects")
+
+local M = {}
 
 local STATE_FILE = util.home() .. "/.local/state/rex-orchestrator/agents.json"
 
@@ -44,6 +49,12 @@ local function forget(id)
   save_agents(kept)
 end
 
+function M.remember(record)
+  local agents = load_agents()
+  table.insert(agents, record)
+  save_agents(agents)
+end
+
 ---------------------------------------------------------------- live status
 
 -- The agent's state from its terminal's program status records.
@@ -60,64 +71,103 @@ local function terminal_state(session_id, block_id)
   return best.state or "idle", detail
 end
 
--- Every remembered agent, with its current state, most urgent first.
-local function list_agents()
+-- Who runs Claude in which pane. A solo agent has one member, with no role.
+local function members_of(record)
+  return record.members or { { block = record.agent_block } }
+end
+
+-- A restored session (after the Rex server restarts) keeps tab and pane
+-- labels but may not keep IDs. Find the record's tab by its label, take the
+-- new IDs, and return the window. Returns nil if the tab isn't there.
+local function rebind(record, by_label)
+  local prefix = record.members and settings.team.window_prefix or settings.window_prefix
+  local found = by_label[prefix .. record.slug]
+  if found == nil then return nil end
+  if record.members then
+    for _, m in ipairs(record.members) do
+      if found.labelled[m.role] == nil then return nil end
+    end
+    for _, m in ipairs(record.members) do m.block = found.labelled[m.role] end
+  else
+    if found.labelled.agent == nil then return nil end
+    record.agent_block = found.labelled.agent
+    record.shell_block = found.labelled.shell
+  end
+  record.id = found.window_id
+  record.session_id = found.session_id
+  return found
+end
+
+local function member_state(record, w, block)
+  if w == nil then return "closed" end
+  if w.blocks[block] == nil then return "exited" end
+  if util.at_shell(w.session_id, block) then
+    -- Claude isn't running: still starting up, or it has exited.
+    local young = record.created_ts and (os.time() - record.created_ts) < 20
+    return young and "starting" or "exited"
+  end
+  return terminal_state(w.session_id, block)
+end
+
+-- Every agent with its current state, most urgent first. A team member is
+-- one entry, with the team's fields plus `role`; `key` (slug, or slug/role)
+-- tells entries apart, and `id` is the tab, shared by a team's members.
+function M.list()
   local windows, by_label = util.windows()
-  local agents = load_agents()
+  local records = load_agents()
   local rebound = false
   local out = {}
-  for _, a in ipairs(agents) do
-    local w = windows[a.id]
+  for _, record in ipairs(records) do
+    local w = windows[record.id]
     if w == nil then
-      -- A restored session (after the Rex server restarts) keeps tab and
-      -- pane labels but may not keep IDs. Find the agent's tab by its label
-      -- and remember the new IDs.
-      local found = by_label[settings.window_prefix .. a.slug]
-      if found and found.labelled.agent then
-        a.id = found.window_id
-        a.session_id = found.session_id
-        a.agent_block = found.labelled.agent
-        a.shell_block = found.labelled.shell
-        w, rebound = found, true
+      w = rebind(record, by_label)
+      if w ~= nil then rebound = true end
+    end
+    for _, m in ipairs(members_of(record)) do
+      local entry = {}
+      for k, v in pairs(record) do
+        if k ~= "members" then entry[k] = v end
       end
+      entry.key = m.role and (record.slug .. "/" .. m.role) or record.slug
+      entry.role = m.role
+      entry.agent_block = m.block
+      entry.state, entry.detail = member_state(record, w, m.block)
+      -- A tab moved to another session keeps its ID; follow it.
+      if w ~= nil then entry.session_id = w.session_id end
+      entry.live = (w ~= nil)
+      table.insert(out, entry)
     end
-    local entry = {}
-    for k, v in pairs(a) do entry[k] = v end
-    if w == nil then
-      entry.state = "closed"
-    elseif w.blocks[a.agent_block] == nil then
-      entry.state = "exited"
-    elseif util.at_shell(w.session_id, a.agent_block) then
-      -- Claude isn't running: still starting up, or it has exited.
-      local young = a.created_ts and (os.time() - a.created_ts) < 20
-      entry.state = young and "starting" or "exited"
-    else
-      entry.state, entry.detail = terminal_state(w.session_id, a.agent_block)
-    end
-    -- A tab moved to another session keeps its ID; follow it.
-    if w ~= nil then entry.session_id = w.session_id end
-    entry.live = (w ~= nil)
-    table.insert(out, entry)
   end
-  if rebound then save_agents(agents) end
+  if rebound then save_agents(records) end
   table.sort(out, function(x, y)
     local px, py = PRIORITY[x.state] or 9, PRIORITY[y.state] or 9
     if px ~= py then return px < py end
-    return (x.created_at or "") > (y.created_at or "")
+    if x.created_at ~= y.created_at then return (x.created_at or "") > (y.created_at or "") end
+    return x.key < y.key
   end)
   return out
 end
 
+-- Whether an agent is waiting on you. A team's implementer, tester, and
+-- reviewer report to its master, so one of them finishing doesn't need you.
+local function needs_you(a)
+  if a.state == "blocked" or a.state == "error" then return true end
+  return a.state == "done" and (a.role == nil or a.role == "master")
+end
+
 -- Ask which agent. `fallback` is the rexo command that asks in a terminal
--- when the app can't show palette prompts.
-local function pick_agent(ctx, agents, title, filter, fallback)
-  local items = {}
+-- when the app can't show palette prompts. With `whole`, a team is one item
+-- (for finishing it) instead of one per member.
+local function pick_agent(ctx, agents, title, filter, fallback, whole)
+  local items, by_id = {}, {}
   for _, a in ipairs(agents) do
-    if filter == nil or filter(a) then
+    local id = whole and a.slug or a.key
+    if by_id[id] == nil and (filter == nil or filter(a)) then
+      by_id[id] = a
       local detail = a.state .. (a.detail and (" · " .. a.detail) or "")
       table.insert(items, {
-        id = a.id,
-        title = a.slug,
+        id = id,
+        title = (whole and a.role) and (a.slug .. " (team)") or id,
         subtitle = util.basename(a.repo) .. " · " .. a.task,
         detail = detail,
         icon = ICON[a.state],
@@ -128,19 +178,19 @@ local function pick_agent(ctx, agents, title, filter, fallback)
   local id = util.pick(ctx, { title = title, placeholder = "Filter agents", items = items },
     { cmd = fallback })
   if id == nil then return nil, "cancelled" end
-  for _, a in ipairs(agents) do
-    if a.id == id then return a end
-  end
+  return by_id[id]
 end
 
 local function show_agent(ctx, a)
-  local block = (a.state ~= "exited") and a.agent_block or a.shell_block
+  local block = a.agent_block
+  -- A solo agent that has exited shows its shell; a team member, its tab.
+  if a.state == "exited" then block = a.shell_block end
   util.show(ctx, a.session_id, a.id, block)
 end
 
----------------------------------------------------------------- agent_new
+---------------------------------------------------------------- starting
 
-local function pick_repo(ctx, cwd)
+local function pick_repo(ctx, cwd, kind)
   local items = {}
   for _, p in ipairs(projects) do
     local dir = util.expand(p.dir)
@@ -149,11 +199,11 @@ local function pick_repo(ctx, cwd)
     end
   end
   local choice = util.pick(ctx, {
-    title = "Start an agent in which repository?",
+    title = "Start " .. (kind == "team" and "a team" or "an agent") .. " in which repository?",
     placeholder = "Filter projects, or type a path",
     items = items,
     allow_other = true,
-  }, { cmd = "agent", cwd = cwd })
+  }, { cmd = kind, cwd = cwd })
   if choice == nil then return nil end
   if type(choice) == "table" then choice = util.expand(util.trim(choice.text)) end
   local root = util.git_root(choice)
@@ -161,54 +211,126 @@ local function pick_repo(ctx, cwd)
   return root
 end
 
--- A branch and worktree directory that don't exist yet.
-local function unique_target(repo, slug)
+-- The repository and task for a new agent or team (`kind`, which is also the
+-- rexo command that asks in a terminal): from the arguments, the focused
+-- terminal, or by asking. Returns nil when the question was cancelled or
+-- handed to a terminal.
+function M.repo_and_task(ctx, args, kind)
+  local repo, cwd
+  if args.repo then
+    repo = util.git_root(util.expand(args.repo))
+    if repo == nil then error("not a git repository: " .. args.repo, 0) end
+  else
+    cwd = util.block_cwd(ctx.block_id)
+    repo = util.git_root(cwd)
+  end
+  if repo == nil then
+    repo = pick_repo(ctx, cwd, kind)
+    if repo == nil then return nil end
+  end
+
+  if util.try({ "git", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD" }) == nil then
+    error(util.basename(repo) .. " has no commits yet. Make a first commit, then start " .. kind .. "s.", 0)
+  end
+
+  local task = args.task
+  if task == nil or util.trim(task) == "" then
+    local fallback = kind .. " --repo " .. util.shell_quote(repo)
+    if args.base then fallback = fallback .. " --base " .. util.shell_quote(args.base) end
+    task = util.input(ctx, {
+      title = "New " .. kind .. " in " .. util.basename(repo),
+      placeholder = "What should the " .. kind .. " do?",
+      confirm = "Start " .. kind,
+    }, { cmd = fallback, cwd = repo })
+    if task == nil then return nil end
+  end
+  task = util.trim(task)
+  if task == "" then return nil end
+  return repo, task
+end
+
+-- A slug, branch and worktree directory that don't exist yet, and no other
+-- agent or team uses.
+local function unique_target(repo, slug, branch_prefix)
+  local used = {}
+  for _, a in ipairs(load_agents()) do used[a.slug] = true end
   local n = 1
   while true do
     local name = (n == 1) and slug or (slug .. "-" .. n)
-    local branch = settings.branch_prefix .. name
+    local branch = branch_prefix .. name
     local dir = settings.worktree_dir(repo, name)
     local taken = util.try({ "git", "-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/" .. branch })
-    if taken == nil and not util.exists(dir) then
+    if not used[name] and taken == nil and not util.exists(dir) then
       return name, branch, dir
     end
     n = n + 1
   end
 end
 
--- The command line typed into the agent's shell.
+-- Make a branch and a worktree for a task. Returns the slug, branch,
+-- worktree directory and base.
+function M.add_worktree(repo, task, base, branch_prefix)
+  base = base or util.run({ "git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD" })
+  local name, branch, dir = unique_target(repo, util.slug(task), branch_prefix)
+  util.mkdir_p(util.dirname(dir))
+  util.run({ "git", "-C", repo, "worktree", "add", "-b", branch, dir, base })
+  return name, branch, dir, base
+end
+
+-- Undo add_worktree, for an agent or team that never started.
+function M.remove_worktree(repo, dir, branch)
+  util.try({ "git", "-C", repo, "worktree", "remove", dir })
+  util.try({ "git", "-C", repo, "branch", "-D", branch })
+end
+
+-- Fill {name} placeholders in a prompt.
+function M.fill(text, vars)
+  for key, value in pairs(vars) do
+    text = text:gsub("{" .. key .. "}", util.literal(value))
+  end
+  return text
+end
+
+-- The command line typed into a pane's shell to start Claude Code.
 --
 -- It is typed into an interactive shell rather than run as the block's
 -- command, because ~/.zshrc (which only interactive shells read) is what puts
 -- claude and the mise tools on PATH. It also means that when the agent exits,
 -- you're left at a prompt in its worktree.
 --
--- The preamble goes in a file in the worktree's private git directory, so the
+-- opts: dir (the worktree), name, and optionally prompt (appended to the
+-- system prompt), prompt_file (a name for it), allowed (tool rules to allow
+-- without asking), and task (the first message).
+--
+-- The prompt goes in a file in the worktree's private git directory, so the
 -- typed line stays short and `git worktree remove` cleans it up.
-local function agent_command_line(task, name, dir, vars)
+function M.claude_command_line(opts)
   local words = {}
   for _, part in ipairs(settings.agent_command) do
     table.insert(words, util.shell_quote(part))
   end
-  table.insert(words, "--name " .. util.shell_quote(name))
-  if settings.preamble then
-    local text = settings.preamble
-    for key, value in pairs(vars) do
-      text = text:gsub("{" .. key .. "}", util.literal(value))
-    end
-    local gitdir = util.run({ "git", "-C", dir, "rev-parse", "--absolute-git-dir" })
-    local file = gitdir .. "/rex-agent-prompt.md"
+  if opts.allowed then
+    -- --allowedTools takes several values, so the flags after it end the
+    -- list; the task mustn't come straight after it.
+    table.insert(words, "--allowedTools " .. util.shell_quote(table.concat(opts.allowed, ",")))
+  end
+  table.insert(words, "--name " .. util.shell_quote(opts.name))
+  if opts.prompt then
+    local gitdir = util.run({ "git", "-C", opts.dir, "rev-parse", "--absolute-git-dir" })
+    local file = gitdir .. "/" .. (opts.prompt_file or "rex-agent-prompt.md")
     local f = assert(io.open(file, "w"))
-    f:write(util.trim(text), "\n")
+    f:write(util.trim(opts.prompt), "\n")
     f:close()
     table.insert(words, '--append-system-prompt "$(cat ' .. util.shell_quote(file) .. ')"')
   end
   if settings.permission_mode then
     table.insert(words, "--permission-mode " .. util.shell_quote(settings.permission_mode))
   end
-  table.insert(words, util.shell_quote(task))
+  if opts.task then table.insert(words, util.shell_quote(opts.task)) end
   return table.concat(words, " ")
 end
+
+---------------------------------------------------------------- agent_new
 
 rex.action{
   name = "agent_new",
@@ -218,49 +340,24 @@ rex.action{
   description = "Start Claude Code on a task in its own git worktree and tab.",
   args = { task = "string?", repo = "string?", base = "string?", focus = "boolean?" },
   run = function(ctx, args)
-    -- Which repository: an argument, the focused terminal's, or ask.
-    local repo, cwd
-    if args.repo then
-      repo = util.git_root(util.expand(args.repo))
-      if repo == nil then error("not a git repository: " .. args.repo, 0) end
-    else
-      cwd = util.block_cwd(ctx.block_id)
-      repo = util.git_root(cwd)
-    end
-    if repo == nil then
-      repo = pick_repo(ctx, cwd)
-      if repo == nil then return end
-    end
+    local repo, task = M.repo_and_task(ctx, args, "agent")
+    if repo == nil then return end
 
-    if util.try({ "git", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD" }) == nil then
-      error(util.basename(repo) .. " has no commits yet. Make a first commit, then start agents.", 0)
-    end
-
-    local task = args.task
-    if task == nil or util.trim(task) == "" then
-      local fallback = "agent --repo " .. util.shell_quote(repo)
-      if args.base then fallback = fallback .. " --base " .. util.shell_quote(args.base) end
-      task = util.input(ctx, {
-        title = "New agent in " .. util.basename(repo),
-        placeholder = "What should the agent do?",
-        confirm = "Start agent",
-      }, { cmd = fallback, cwd = repo })
-      if task == nil then return end
-    end
-    task = util.trim(task)
-    if task == "" then return end
-
-    local base = args.base or util.run({ "git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD" })
-    local name, branch, dir = unique_target(repo, util.slug(task))
-
-    util.mkdir_p(util.dirname(dir))
-    util.run({ "git", "-C", repo, "worktree", "add", "-b", branch, dir, base })
+    local name, branch, dir, base = M.add_worktree(repo, task, args.base, settings.branch_prefix)
 
     local vars = { worktree = dir, branch = branch, base = base, repo = repo }
     local agent = rex.layout.block{
       flavor = util.SHELL,
       label = "agent",
-      options = { cwd = dir, initial_input = agent_command_line(task, name, dir, vars) .. "\r" },
+      options = {
+        cwd = dir,
+        initial_input = M.claude_command_line{
+          dir = dir,
+          name = name,
+          prompt = settings.preamble and M.fill(settings.preamble, vars),
+          task = task,
+        } .. "\r",
+      },
     }
     local layout = agent
     if settings.shell_pane then
@@ -278,8 +375,7 @@ rex.action{
     }
     if err ~= nil then
       -- Don't leave a worktree behind for an agent that never started.
-      util.try({ "git", "-C", repo, "worktree", "remove", dir })
-      util.try({ "git", "-C", repo, "branch", "-D", branch })
+      M.remove_worktree(repo, dir, branch)
       error(err, 0)
     end
 
@@ -297,9 +393,7 @@ rex.action{
       created_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
       created_ts = os.time(),
     }
-    local agents = load_agents()
-    table.insert(agents, record)
-    save_agents(agents)
+    M.remember(record)
     return record
   end,
 }
@@ -310,9 +404,9 @@ rex.action{
   name = "agent_status",
   title = "Agent: Status (JSON)",
   category = "Orchestrator",
-  description = "Every agent and its current state, most urgent first.",
+  description = "Every agent and team member and its current state, most urgent first.",
   run = function(ctx, args)
-    return { agents = list_agents() }
+    return { agents = M.list() }
   end,
 }
 
@@ -321,7 +415,7 @@ local function live(a) return a.live end
 -- What the CLI gets back after showing an agent, so rexo can tell whether
 -- the app needs to switch sessions.
 local function shown(ctx, a)
-  return { id = a.id, slug = a.slug, state = a.state, session_id = a.session_id,
+  return { id = a.id, slug = a.slug, key = a.key, state = a.state, session_id = a.session_id,
     other_session = (a.session_id ~= ctx.session_id) }
 end
 
@@ -329,10 +423,10 @@ rex.action{
   name = "agent_jump",
   title = "Agent: Go to…",
   category = "Orchestrator",
-  keywords = "switch agents list status",
-  description = "Pick an agent, most urgent first, and show its tab.",
+  keywords = "switch agents team list status",
+  description = "Pick an agent or team member, most urgent first, and show it.",
   run = function(ctx, args)
-    local a, why = pick_agent(ctx, list_agents(), "Go to agent", live, "jump")
+    local a, why = pick_agent(ctx, M.list(), "Go to agent", live, "jump")
     if a == nil then
       if why == "none" then error("No agents are running. Start one with Agent: Start on a Task…", 0) end
       return
@@ -346,11 +440,11 @@ rex.action{
   name = "agent_show",
   title = "Agent: Show by ID",
   category = "Orchestrator",
-  description = "Show one agent's tab, given its window ID or slug.",
+  description = "Show one agent, given its window ID, slug, or team/role. A team shows its most urgent member.",
   args = { id = "string" },
   run = function(ctx, args)
-    for _, a in ipairs(list_agents()) do
-      if a.live and (a.id == args.id or a.slug == args.id) then
+    for _, a in ipairs(M.list()) do
+      if a.live and (a.key == args.id or a.id == args.id or a.slug == args.id) then
         show_agent(ctx, a)
         return shown(ctx, a)
       end
@@ -363,13 +457,13 @@ rex.action{
   name = "agent_next",
   title = "Agent: Go to the One That Needs You",
   category = "Orchestrator",
-  keywords = "next blocked waiting done attention inbox",
+  keywords = "next blocked waiting done attention inbox team",
   description = "Show the agent that is blocked, failed, or finished, most urgent first.",
   args = { pick = "boolean?" },
   run = function(ctx, args)
-    local agents = list_agents()
+    local agents = M.list()
     for _, a in ipairs(agents) do
-      if a.live and (PRIORITY[a.state] or 9) <= PRIORITY.done and a.agent_block ~= ctx.block_id then
+      if a.live and needs_you(a) and a.agent_block ~= ctx.block_id then
         show_agent(ctx, a)
         return shown(ctx, a)
       end
@@ -390,20 +484,20 @@ rex.action{
   name = "agent_finish",
   title = "Agent: Finish…",
   category = "Orchestrator",
-  keywords = "close remove clean worktree done",
-  description = "Close an agent's tab and optionally remove its worktree. Its branch is kept.",
+  keywords = "close remove clean worktree done team",
+  description = "Close an agent's or team's tab and optionally remove its worktree. Its branch is kept.",
   args = { id = "string?", remove_worktree = "boolean?" },
   run = function(ctx, args)
-    local agents = list_agents()
+    local agents = M.list()
     local a
     if args.id then
       for _, x in ipairs(agents) do
-        if x.id == args.id or x.slug == args.id then a = x end
+        if a == nil and (x.key == args.id or x.id == args.id or x.slug == args.id) then a = x end
       end
       if a == nil then error("no agent " .. args.id, 0) end
     else
       local why
-      a, why = pick_agent(ctx, agents, "Finish agent", nil, "finish")
+      a, why = pick_agent(ctx, agents, "Finish agent", nil, "finish", true)
       if a == nil then
         if why == "none" then error("There are no agents to finish.", 0) end
         return
@@ -454,6 +548,8 @@ rex.action{
       local _, err = rex.session.close_window{ session_id = a.session_id, window_id = a.id }
       if err ~= nil then error(err, 0) end
     end
-    return { id = a.id, slug = a.slug, branch = a.branch, worktree_removed = remove }
+    return { id = a.id, slug = a.slug, team = (a.role ~= nil), branch = a.branch, worktree_removed = remove }
   end,
 }
+
+return M

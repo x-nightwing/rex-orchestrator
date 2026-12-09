@@ -1,4 +1,5 @@
--- A live board of every agent and what it's doing, most urgent first.
+-- A live board of every agent (and team member) and what it's doing, most
+-- urgent first.
 --
 --   rex do scripts/dashboard.lua        (or: rexo dash)
 --
@@ -42,7 +43,7 @@ local function render()
   local rest = cols - STATE_W - AGENT_W - REPO_W
   local out = { ESC .. "H" .. ESC .. "2J" }
   table.insert(out, ESC .. "1mAgents" .. ESC .. "0m  " .. ESC .. "2m" ..
-    fit(os.date("%H:%M:%S") .. "  alt+cmd+a new · alt+cmd+j go to · alt+shift+cmd+j next", cols - 8) ..
+    fit(os.date("%H:%M:%S") .. "  alt+cmd+a new · alt+shift+cmd+a team · alt+cmd+j go to · alt+shift+cmd+j next", cols - 8) ..
     ESC .. "0m\n\n")
 
   if res == nil then
@@ -63,7 +64,7 @@ local function render()
         tail = ESC .. color .. "m" .. tail:sub(1, n) .. ESC .. "0m" .. tail:sub(n + 1)
       end
       table.insert(out, ESC .. color .. "m" .. col(LABEL[a.state] or a.state, STATE_W) .. ESC .. "0m" ..
-        col(a.slug, AGENT_W) .. col(repo, REPO_W) .. tail .. "\n")
+        col(a.key or a.slug, AGENT_W) .. col(repo, REPO_W) .. tail .. "\n")
     end
   end
   io.write(table.concat(out))

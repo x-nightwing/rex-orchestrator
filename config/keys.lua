@@ -37,6 +37,7 @@ rex.bind("resize/enter", "client.mode.exit")
 
 -- Orchestrator (actions defined in orchestrator/*.lua).
 rex.bind("alt+cmd+a", "agent_new")            -- start an agent on a task
+rex.bind("alt+shift+cmd+a", "team_new")       -- start a team (master, implementer, tester, reviewer)
 rex.bind("alt+cmd+j", "agent_jump")           -- pick an agent to look at
 rex.bind("alt+shift+cmd+j", "agent_next")     -- go to the agent that needs you most
 rex.bind("alt+cmd+o", "workspace_open")       -- open a project workspace

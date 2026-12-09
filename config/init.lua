@@ -9,4 +9,5 @@
 
 require("keys")
 require("orchestrator.agents")
+require("orchestrator.teams")
 require("orchestrator.workspaces")

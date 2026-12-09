@@ -4,6 +4,7 @@ My [Rex](https://www.superlogical.com/rex/docs) setup, in one repo:
 
 - **Rex config.** `config/` *is* `~/.config/rex`: keybindings, custom actions, settings.
 - **Parallel agent runner.** Start Claude Code on a task in its own git worktree and tab, see which agents need you, jump to them, clean up after.
+- **Agent teams.** A master, implementer, tester, and reviewer in one tab, sharing a worktree. The master delegates; the others report back to it.
 - **Project workspaces.** Describe a project's tabs and panes once, open the whole thing with one key.
 
 Everything is Rex Lua plus a little shell. There's no build step.
@@ -25,7 +26,7 @@ with `-dirty` added when tracked files have uncommitted changes. The installed `
 live config are the same checkout, so this is the version Rex is running (as of the last
 `rexo reload`).
 
-> **Where the questions appear.** `alt+cmd+a`, `alt+cmd+j`, `alt+cmd+o` and "Agent: Finish…"
+> **Where the questions appear.** `alt+cmd+a`, `alt+shift+cmd+a`, `alt+cmd+j`, `alt+cmd+o` and "Agent: Finish…"
 > ask in the app's command palette when the app supports prompts (`rex.ui`). The current
 > Stable app (1.0.0, build 2275) doesn't: the server answers "unsupported". Settings → Server →
 > Server Version lists what the app can't use. In that case the same keys open a small floating
@@ -45,11 +46,12 @@ switch session, `shift+cmd+p` palette. `config/keys.lua` adds:
 | `ctrl+cmd+=` | balance splits |
 | `ctrl+cmd+r` | resize mode: arrows resize, `=` balances, `esc`/`return` leaves |
 | `alt+cmd+a` | **start an agent** on a task, in the focused pane's repo |
+| `alt+shift+cmd+a` | **start a team** on a task: master, implementer, tester, reviewer |
 | `alt+cmd+j` | **go to an agent** (picker, most urgent first) |
 | `alt+shift+cmd+j` | **go to the agent that needs you** (blocked, failed, or done) |
 | `alt+cmd+o` | **open a project workspace** |
 
-All of the actions are also in the command palette, under "Agent:" and "Open Project Workspace…".
+All of the actions are also in the command palette, under "Agent:", "Team:" and "Open Project Workspace…".
 
 ## Agents
 
@@ -97,11 +99,61 @@ trusts the whole repository, so later worktrees of that repo don't ask again.
 `finish` refuses to remove a worktree that has uncommitted changes, and it never deletes the
 branch. Merge or delete branches yourself.
 
-Agents are tracked in `~/.local/state/rex-orchestrator/agents.json`.
+Agents and teams are tracked in `~/.local/state/rex-orchestrator/agents.json`.
 
 Tune the runner in `config/orchestrator/settings.lua`: worktree location, branch prefix,
 permission mode (e.g. `acceptEdits`), whether new agents take focus, the shell pane, and the
 preamble text.
+
+## Teams
+
+```sh
+rexo team "add rate limiting to /login"            # in the current repo
+rexo team --repo ~/code/api --base main "add rate limiting to /login"
+rexo finish add-rate-limiting-to-login             # close the tab, remove the worktree, keep the branch
+```
+
+A team is four Claude Code agents in one tab, one per pane, all working in one git worktree
+(`<repo>.worktrees/<slug>`, branch `team/<slug>`):
+
+```
+master      | implementer
+------------+------------
+tester      | reviewer
+```
+
+Each one's session is named `<role>@<slug>`, which Claude shows on its prompt box and in the
+terminal title, so you can tell the panes apart. The master gets the task as its first message,
+and you talk to it in its pane. It plans and delegates: code to the implementer, tests to the
+tester, review to the reviewer. The others wait for work, do it, and report back. When the
+reviewer approves and the tests pass, the master commits. Nobody else commits, and nobody pushes.
+
+Agents message each other with `rexo tell ROLE MESSAGE` (or the message on stdin). It types
+`[from <sender>] <message>` into the other agent's prompt. If that agent is busy, Claude queues
+the message and reads it when it finishes its current step. The rules are kept by `rexo tell`
+itself, not just the prompts:
+
+- The implementer, tester, and reviewer can message only the master. Anything they need from
+  each other goes through it.
+- It refuses, and sends nothing, when the other agent is waiting on you (a permission prompt,
+  folder trust), is still starting, or has exited. Typing there would answer the prompt or run
+  the text as a shell command. The error tells the sender why, so it can try again or tell you.
+- It works only from a team agent's pane; it knows who's sending from the pane it runs in.
+
+Each member is allowed `Bash(rexo tell *)` without asking. Everything else follows your Claude
+Code permissions, as for any agent.
+
+Team members show up in `rexo agents`, `rexo jump`, the dashboard, and `alt+shift+cmd+j` as
+`<slug>/<role>`. A finished implementer, tester, or reviewer doesn't count as needing you,
+because it has reported to the master; a blocked one does. `rexo finish` closes the whole team.
+
+The roles' instructions are in `config/orchestrator/settings.lua` under `team.prompts`. Edit
+them to change how the team works, then `rexo reload`.
+
+A few things to know:
+
+- In a repo Claude doesn't trust yet, all four panes stop at "trust this folder?". Answer each.
+- A message pasted into a pane joins anything you've half-typed at that agent's prompt.
 
 ## Workspaces
 
@@ -139,6 +191,7 @@ config/                     linked to ~/.config/rex
   orchestrator/
     settings.lua            agent runner settings
     agents.lua              agent_new, agent_status, agent_jump, agent_next, agent_finish
+    teams.lua               team_new, team_tell
     workspaces.lua          workspace_open
     util.lua                shared helpers
 scripts/dashboard.lua       live agent board (rex do)
