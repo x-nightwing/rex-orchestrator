@@ -3,6 +3,7 @@
 #
 #   config/   -> ~/.config/rex       (Rex's config directory)
 #   bin/rexo  -> ~/.local/bin/rexo
+#   claude/skills/restart -> ~/.claude/skills/restart   (Claude Code /restart skill)
 #
 # Nothing that already exists is replaced: move it aside and run this again.
 set -eu
@@ -28,6 +29,7 @@ link() {
 status=0
 link "$root/config" "$config_dir" || status=1
 link "$root/bin/rexo" "$HOME/.local/bin/rexo" || status=1
+link "$root/claude/skills/restart" "$HOME/.claude/skills/restart" || status=1
 
 for tool in rex jq git; do
   command -v "$tool" >/dev/null 2>&1 || { echo "missing $tool on PATH" >&2; status=1; }

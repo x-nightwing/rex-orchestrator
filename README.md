@@ -6,6 +6,7 @@ My [Rex](https://www.superlogical.com/rex/docs) setup, in one repo:
 - **Parallel agent runner.** Start Claude Code on a task in its own git worktree and tab, see which agents need you, jump to them, clean up after.
 - **Agent teams.** A master, implementer, tester, and reviewer in one tab, sharing a worktree. The master delegates; the others report back to it.
 - **Project workspaces.** Describe a project's tabs and panes once, open the whole thing with one key.
+- **`/restart` for Claude Code.** Tell Claude to restart and it relaunches itself in its pane on the newest version, same conversation.
 
 Everything is Rex Lua plus a little shell. There's no build step.
 
@@ -15,7 +16,8 @@ Everything is Rex Lua plus a little shell. There's no build step.
 ./install.sh
 ```
 
-This links `config/` → `~/.config/rex` and `bin/rexo` → `~/.local/bin/rexo`, then runs
+This links `config/` → `~/.config/rex`, `bin/rexo` → `~/.local/bin/rexo`, and
+`claude/skills/restart` → `~/.claude/skills/restart`, then runs
 `rex config check` and `rex config reload`. It never replaces a file it didn't create, and
 it's safe to run again.
 
@@ -181,6 +183,19 @@ start it again. To give a project its own key:
 rex.bind("alt+cmd+1", "workspace_open", { name = "my-app" })
 ```
 
+## Restarting Claude
+
+Claude Code installs updates in the background, but a running session keeps the old version
+until it's restarted. Say "restart" (or `/restart`) to any Claude running in a Rex pane, agents
+included. It runs `claude/skills/restart/restart.sh`, which starts a detached watcher and
+returns. Once that turn ends, the watcher stops Claude and types `claude --resume <session id>`
+into the pane's shell, so you're back in the same conversation on the newest version.
+
+- It needs `claude` to have been started from a shell in a Rex pane. Elsewhere it says so and
+  tells you to `/exit` and `claude --resume <id>` by hand.
+- The new process is plain `claude --resume`: flags from the original launch aren't carried over.
+- The watcher logs to `$TMPDIR/claude-restart-<session id>.log`.
+
 ## Layout
 
 ```
@@ -196,6 +211,7 @@ config/                     linked to ~/.config/rex
     util.lua                shared helpers
 scripts/dashboard.lua       live agent board (rex do)
 bin/rexo                    shell front end
+claude/skills/restart/      Claude Code /restart skill, linked to ~/.claude/skills/restart
 install.sh
 ```
 
