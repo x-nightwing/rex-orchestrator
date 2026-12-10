@@ -7,6 +7,9 @@
 --   ------------+------------
 --   tester      | reviewer
 --
+-- The tab opens in the session named by settings.team.session ("Development
+-- Teams"), so teams have their own section in the sidebar.
+--
 -- The master gets the task and delegates. Agents message each other with
 -- `rexo tell ROLE MESSAGE` (team_tell), which types the message into the
 -- other agent's prompt. Only the master talks to the others; they talk only
@@ -27,6 +30,33 @@ local HUB = "master"
 
 -- Rules for tools members may use without asking: messaging each other.
 local ALLOWED = { "Bash(rexo tell *)" }
+
+-- Open a team's tab in the team.session session, creating that session if
+-- it's missing, or in the caller's session when team.session is nil.
+-- Returns the session ID and the new window (window_id, block_ids), or nil
+-- and an error.
+local function open_tab(ctx, label, layout, focus)
+  local session_id = ctx.session_id
+  if team.session then
+    session_id = util.find_session(team.session)
+    if session_id == nil then
+      local s, err = rex.call("session.create", {
+        label = team.session,
+        initial_windows = { { window_label = label, layout = layout } },
+      })
+      if s == nil then return nil, nil, err end
+      return s.session_id, s.initial_windows[1]
+    end
+    util.attach(ctx, session_id)
+  end
+  local w, err = rex.session.new_window{
+    session_id = session_id,
+    window_label = label,
+    layout = layout,
+    focus = focus,
+  }
+  return session_id, w, err
+end
 
 rex.action{
   name = "team_new",
@@ -66,12 +96,8 @@ rex.action{
     local focus = team.focus
     if args.focus ~= nil then focus = args.focus end
 
-    local w, err = rex.session.new_window{
-      window_label = team.window_prefix .. name,
-      layout = layout,
-      focus = focus,
-    }
-    if err ~= nil then
+    local session_id, w, err = open_tab(ctx, team.window_prefix .. name, layout, focus)
+    if w == nil then
       agents.remove_worktree(repo, dir, branch)
       error(err, 0)
     end
@@ -82,12 +108,12 @@ rex.action{
       table.insert(members, { role = role, block = w.block_ids[i] })
     end
     if focus then
-      rex.session.focus_block{ session_id = ctx.session_id, block_id = members[1].block }
+      util.show(ctx, session_id, w.window_id, members[1].block)
     end
 
     local record = {
       id = w.window_id,
-      session_id = ctx.session_id,
+      session_id = session_id,
       slug = name,
       task = task,
       repo = repo,
@@ -99,6 +125,8 @@ rex.action{
       created_ts = os.time(),
     }
     agents.remember(record)
+    -- Not saved: tells rexo the app has to switch sessions to show the team.
+    record.other_session = focus and session_id ~= ctx.session_id
     return record
   end,
 }

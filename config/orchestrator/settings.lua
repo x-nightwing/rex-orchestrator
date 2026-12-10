@@ -51,6 +51,12 @@ Don't push, open pull requests, or merge unless the user asks you to.]],
     window_prefix = "team:",
     branch_prefix = "team/",
 
+    -- Team tabs open in the session with this label, so the sidebar shows
+    -- them together in their own section. It's created with the first team,
+    -- and stays when the last one finishes. nil opens each team in the
+    -- session you start it from.
+    session = "Development Teams",
+
     -- Switch to the new team's tab, with the master's pane focused.
     focus = true,
 

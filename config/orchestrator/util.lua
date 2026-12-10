@@ -146,6 +146,15 @@ function M.git_root(dir)
   return M.try({ "git", "-C", dir, "rev-parse", "--show-toplevel" })
 end
 
+-- The ID of the first session with this label, or nil.
+function M.find_session(label)
+  local list, err = rex.call("session.list")
+  if list == nil then error("can't list sessions: " .. tostring(err), 0) end
+  for _, s in ipairs(list.sessions or {}) do
+    if s.label == label then return s.session_id end
+  end
+end
+
 local function call_attach(session_id)
   -- rex.session.attach exists in `rex do` scripts but not in server actions.
   if type(rex.session.attach) == "function" then

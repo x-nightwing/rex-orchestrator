@@ -180,8 +180,13 @@ case $cmd in
       '{task: $task, repo: $repo}
        + (if $base != "" then {base: $base} else {} end)
        + (if $focus != "" then {focus: true} else {} end)')
-    rex do "${cmd}_new" --args "$args" |
+    out=$(rex do "${cmd}_new" --args "$args")
+    printf '%s\n' "$out" |
       jq -r '"started \(if .members then "team " else "" end)\(.slug) on \(.branch)\n  worktree \(.worktree)"'
+    # A team opens in its own session (settings.team.session).
+    if [ "$(printf '%s\n' "$out" | jq -r '.other_session')" = true ]; then
+      switch_to "$(printf '%s\n' "$out" | jq -r '.session_id')"
+    fi
     if [ "${REXO_HOLD:-}" = 1 ]; then sleep 1; fi
     ;;
 

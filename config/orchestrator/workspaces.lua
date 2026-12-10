@@ -10,12 +10,7 @@ local function find_project(name)
   end
 end
 
-local function find_session(label)
-  local list = rex.call("session.list") or {}
-  for _, s in ipairs(list.sessions or {}) do
-    if s.label == label then return s.session_id end
-  end
-end
+local find_session = util.find_session
 
 local function pane_layout(pane, dir)
   local cwd = dir

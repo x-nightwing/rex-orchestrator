@@ -21,10 +21,11 @@ return {
   {
     name = "rex-orchestrator",
     dir = "~/x-nightwing/rex-orchestrator",
+    -- Team tabs open in their own session, "Development Teams"
+    -- (team.session in orchestrator/settings.lua).
     tabs = {
-      { label = "claude", run = "claude" },
-      { label = "shell", split = "below", ratio = 0.7,
-        panes = { { label = "shell" }, { label = "git", run = "git status" } } },
+      { label = "Orchestrator", run = "claude --name Orchestrator" },
+      { label = "zsh" },
       { label = "agents", run = "rexo dash" },
     },
   },

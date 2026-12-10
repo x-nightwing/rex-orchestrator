@@ -124,7 +124,14 @@ master      | implementer
 tester      | reviewer
 ```
 
-Each one's session is named `<role>@<slug>`, which Claude shows on its prompt box and in the
+Team tabs don't open beside the one you started from. They all go in a session of their own,
+**Development Teams**, which the sidebar shows as its own section. The first team creates it,
+and it stays after the last team finishes. When the team starts, the app switches to it (from
+the CLI, only with Remote Control on, as for `rexo jump`). Change the session's name, or set it
+to `nil` to keep teams in the session you start them from, with `team.session` in
+`config/orchestrator/settings.lua`.
+
+Each one's Claude session is named `<role>@<slug>`, which Claude shows on its prompt box and in the
 terminal title, so you can tell the panes apart. The master gets the task as its first message,
 and you talk to it in its pane. It plans and delegates: code to the implementer, tests to the
 tester, review to the reviewer. The others wait for work, do it, and report back. When the
