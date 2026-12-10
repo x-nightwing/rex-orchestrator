@@ -77,10 +77,17 @@ Starting an agent does this:
 
 1. Creates branch `agent/<slug>` and a worktree at `<repo>.worktrees/<slug>` from the current
    branch (or `--base`). The repo needs at least one commit.
-2. Opens a tab `agent:<slug>`: Claude Code on the left, a shell in the same worktree on the right.
+2. Opens a tab `agent:<slug>` in the **Development Teams** session: Claude Code on the left, a
+   shell in the same worktree on the right.
 3. Types `claude --name <slug> --append-system-prompt … '<task>'` into that shell. Claude
    learns it's one of several agents, that it should stay in its worktree, and that it should
    commit when done and not push.
+
+Agent and team tabs don't open beside the one you started from. They all go in a session of
+their own, **Development Teams**, which the sidebar shows as its own section. The first agent or
+team creates it, and it stays after the last one finishes. Change the session's name, or set it
+to `nil` to open each in the session you start it from, with `session` in
+`config/orchestrator/settings.lua`.
 
 Claude Code reports its state to Rex (the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)),
 so each agent tab already shows a spinner while it works and an alert when it's waiting on you.
@@ -104,8 +111,8 @@ branch. Merge or delete branches yourself.
 Agents and teams are tracked in `~/.local/state/rex-orchestrator/agents.json`.
 
 Tune the runner in `config/orchestrator/settings.lua`: worktree location, branch prefix,
-permission mode (e.g. `acceptEdits`), whether new agents take focus, the shell pane, and the
-preamble text.
+the session agents open in, permission mode (e.g. `acceptEdits`), whether new agents take
+focus, the shell pane, and the preamble text.
 
 ## Teams
 
@@ -124,12 +131,8 @@ master      | implementer
 tester      | reviewer
 ```
 
-Team tabs don't open beside the one you started from. They all go in a session of their own,
-**Development Teams**, which the sidebar shows as its own section. The first team creates it,
-and it stays after the last team finishes. When the team starts, the app switches to it (from
-the CLI, only with Remote Control on, as for `rexo jump`). Change the session's name, or set it
-to `nil` to keep teams in the session you start them from, with `team.session` in
-`config/orchestrator/settings.lua`.
+The tab opens in the Development Teams session, like an agent's. When the team starts, the app
+switches to it (from the CLI, only with Remote Control on, as for `rexo jump`).
 
 Each one's Claude session is named `<role>@<slug>`, which Claude shows on its prompt box and in the
 terminal title, so you can tell the panes apart. The master gets the task as its first message,

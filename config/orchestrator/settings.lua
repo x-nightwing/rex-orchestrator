@@ -15,6 +15,12 @@ return {
   -- dashboard find agents through the state file, not this label.
   window_prefix = "agent:",
 
+  -- Agent and team tabs open in the session with this label, so the sidebar
+  -- shows them together in their own section. It's created with the first
+  -- agent or team, and stays when the last one finishes. nil opens each in
+  -- the session you start it from.
+  session = "Development Teams",
+
   -- The program to run and any fixed flags. The runner adds --name,
   -- --append-system-prompt, --permission-mode (if set), and the task.
   agent_command = { "claude" },
@@ -43,19 +49,13 @@ Don't push, open pull requests, or merge unless the user asks you to.]],
   -- Teams: four Claude Code agents in one tab, one per pane, sharing one
   -- worktree. The master (top left) gets the task and delegates to the
   -- implementer, tester, and reviewer with `rexo tell`; they report back to
-  -- the master and never message each other. agent_command and
-  -- permission_mode above apply to every member.
+  -- the master and never message each other. agent_command,
+  -- permission_mode and session above apply to every member.
   team = {
     -- Team tabs are labelled window_prefix .. slug, and branches are
     -- branch_prefix .. slug. Worktrees go where worktree_dir says.
     window_prefix = "team:",
     branch_prefix = "team/",
-
-    -- Team tabs open in the session with this label, so the sidebar shows
-    -- them together in their own section. It's created with the first team,
-    -- and stays when the last one finishes. nil opens each team in the
-    -- session you start it from.
-    session = "Development Teams",
 
     -- Switch to the new team's tab, with the master's pane focused.
     focus = true,

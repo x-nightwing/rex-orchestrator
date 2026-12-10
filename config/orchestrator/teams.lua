@@ -7,8 +7,8 @@
 --   ------------+------------
 --   tester      | reviewer
 --
--- The tab opens in the session named by settings.team.session ("Development
--- Teams"), so teams have their own section in the sidebar.
+-- Like an agent's, the tab opens in the session named by settings.session
+-- ("Development Teams").
 --
 -- The master gets the task and delegates. Agents message each other with
 -- `rexo tell ROLE MESSAGE` (team_tell), which types the message into the
@@ -30,33 +30,6 @@ local HUB = "master"
 
 -- Rules for tools members may use without asking: messaging each other.
 local ALLOWED = { "Bash(rexo tell *)" }
-
--- Open a team's tab in the team.session session, creating that session if
--- it's missing, or in the caller's session when team.session is nil.
--- Returns the session ID and the new window (window_id, block_ids), or nil
--- and an error.
-local function open_tab(ctx, label, layout, focus)
-  local session_id = ctx.session_id
-  if team.session then
-    session_id = util.find_session(team.session)
-    if session_id == nil then
-      local s, err = rex.call("session.create", {
-        label = team.session,
-        initial_windows = { { window_label = label, layout = layout } },
-      })
-      if s == nil then return nil, nil, err end
-      return s.session_id, s.initial_windows[1]
-    end
-    util.attach(ctx, session_id)
-  end
-  local w, err = rex.session.new_window{
-    session_id = session_id,
-    window_label = label,
-    layout = layout,
-    focus = focus,
-  }
-  return session_id, w, err
-end
 
 rex.action{
   name = "team_new",
@@ -96,7 +69,7 @@ rex.action{
     local focus = team.focus
     if args.focus ~= nil then focus = args.focus end
 
-    local session_id, w, err = open_tab(ctx, team.window_prefix .. name, layout, focus)
+    local session_id, w, err = agents.open_tab(ctx, team.window_prefix .. name, layout, focus)
     if w == nil then
       agents.remove_worktree(repo, dir, branch)
       error(err, 0)

@@ -183,7 +183,7 @@ case $cmd in
     out=$(rex do "${cmd}_new" --args "$args")
     printf '%s\n' "$out" |
       jq -r '"started \(if .members then "team " else "" end)\(.slug) on \(.branch)\n  worktree \(.worktree)"'
-    # A team opens in its own session (settings.team.session).
+    # Agents and teams open in their own session (session in settings.lua).
     if [ "$(printf '%s\n' "$out" | jq -r '.other_session')" = true ]; then
       switch_to "$(printf '%s\n' "$out" | jq -r '.session_id')"
     fi

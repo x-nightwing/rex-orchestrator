@@ -1,6 +1,7 @@
 -- Parallel agent runner.
 --
--- agent_new starts Claude Code on a task in its own git worktree and Rex tab.
+-- agent_new starts Claude Code on a task in its own git worktree and Rex tab,
+-- in the session named by settings.session ("Development Teams").
 -- Claude Code reports its state through the Program Status Protocol
 -- (OSC 7501), so Rex already shows a spinner or an alert on each agent's tab,
 -- and these actions read the same state to find the agent that needs you.
@@ -283,6 +284,33 @@ function M.remove_worktree(repo, dir, branch)
   util.try({ "git", "-C", repo, "branch", "-D", branch })
 end
 
+-- Open an agent's or team's tab in the settings.session session, creating
+-- that session if it's missing, or in the caller's session when
+-- settings.session is nil. Returns the session ID and the new window
+-- (window_id, block_ids), or nil and an error.
+function M.open_tab(ctx, label, layout, focus)
+  local session_id = ctx.session_id
+  if settings.session then
+    session_id = util.find_session(settings.session)
+    if session_id == nil then
+      local s, err = rex.call("session.create", {
+        label = settings.session,
+        initial_windows = { { window_label = label, layout = layout } },
+      })
+      if s == nil then return nil, nil, err end
+      return s.session_id, s.initial_windows[1]
+    end
+    util.attach(ctx, session_id)
+  end
+  local w, err = rex.session.new_window{
+    session_id = session_id,
+    window_label = label,
+    layout = layout,
+    focus = focus,
+  }
+  return session_id, w, err
+end
+
 -- Fill {name} placeholders in a prompt.
 function M.fill(text, vars)
   for key, value in pairs(vars) do
@@ -368,20 +396,19 @@ rex.action{
     local focus = settings.focus_new_agent
     if args.focus ~= nil then focus = args.focus end
 
-    local w, err = rex.session.new_window{
-      window_label = settings.window_prefix .. name,
-      layout = layout,
-      focus = focus,
-    }
-    if err ~= nil then
+    local session_id, w, err = M.open_tab(ctx, settings.window_prefix .. name, layout, focus)
+    if w == nil then
       -- Don't leave a worktree behind for an agent that never started.
       M.remove_worktree(repo, dir, branch)
       error(err, 0)
     end
+    if focus then
+      util.show(ctx, session_id, w.window_id, w.block_ids[1])
+    end
 
     local record = {
       id = w.window_id,
-      session_id = ctx.session_id,
+      session_id = session_id,
       slug = name,
       task = task,
       repo = repo,
@@ -394,6 +421,8 @@ rex.action{
       created_ts = os.time(),
     }
     M.remember(record)
+    -- Not saved: tells rexo the app has to switch sessions to show the agent.
+    record.other_session = focus and session_id ~= ctx.session_id
     return record
   end,
 }

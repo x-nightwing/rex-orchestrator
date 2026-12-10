@@ -21,8 +21,8 @@ return {
   {
     name = "rex-orchestrator",
     dir = "~/x-nightwing/rex-orchestrator",
-    -- Team tabs open in their own session, "Development Teams"
-    -- (team.session in orchestrator/settings.lua).
+    -- Agent and team tabs open in their own session, "Development Teams"
+    -- (session in orchestrator/settings.lua).
     tabs = {
       { label = "Orchestrator", run = "claude --name Orchestrator" },
       { label = "zsh" },
