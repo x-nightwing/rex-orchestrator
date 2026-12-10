@@ -319,6 +319,47 @@ function M.fill(text, vars)
   return text
 end
 
+-- How Claude is started in one pane: its session name, the file its appended
+-- prompt goes in, and the tools it may use without asking. A solo agent has
+-- no role. A team member may run `rexo tell` to message its teammates.
+local function launch_opts(slug, role)
+  if role == nil then
+    return { name = slug, prompt_file = "rex-agent-prompt.md" }
+  end
+  return {
+    name = role .. "@" .. slug,
+    prompt_file = "rex-team-" .. role .. ".md",
+    allowed = { "Bash(rexo tell *)" },
+  }
+end
+
+-- The appended prompt goes in a file in the worktree's private git directory,
+-- so the typed line stays short and `git worktree remove` cleans it up.
+local function prompt_path(dir, file)
+  return util.run({ "git", "-C", dir, "rev-parse", "--absolute-git-dir" }) .. "/" .. file
+end
+
+local function command_line(launch, prompt_file, task)
+  local words = {}
+  for _, part in ipairs(settings.agent_command) do
+    table.insert(words, util.shell_quote(part))
+  end
+  if launch.allowed then
+    -- --allowedTools takes several values, so the flags after it end the
+    -- list; the task mustn't come straight after it.
+    table.insert(words, "--allowedTools " .. util.shell_quote(table.concat(launch.allowed, ",")))
+  end
+  table.insert(words, "--name " .. util.shell_quote(launch.name))
+  if prompt_file then
+    table.insert(words, '--append-system-prompt "$(cat ' .. util.shell_quote(prompt_file) .. ')"')
+  end
+  if settings.permission_mode then
+    table.insert(words, "--permission-mode " .. util.shell_quote(settings.permission_mode))
+  end
+  if task then table.insert(words, util.shell_quote(task)) end
+  return table.concat(words, " ")
+end
+
 -- The command line typed into a pane's shell to start Claude Code.
 --
 -- It is typed into an interactive shell rather than run as the block's
@@ -326,36 +367,28 @@ end
 -- claude and the mise tools on PATH. It also means that when the agent exits,
 -- you're left at a prompt in its worktree.
 --
--- opts: dir (the worktree), name, and optionally prompt (appended to the
--- system prompt), prompt_file (a name for it), allowed (tool rules to allow
--- without asking), and task (the first message).
---
--- The prompt goes in a file in the worktree's private git directory, so the
--- typed line stays short and `git worktree remove` cleans it up.
+-- opts: dir (the worktree), slug, role (nil for a solo agent), and optionally
+-- prompt (appended to the system prompt) and task (the first message).
 function M.claude_command_line(opts)
-  local words = {}
-  for _, part in ipairs(settings.agent_command) do
-    table.insert(words, util.shell_quote(part))
-  end
-  if opts.allowed then
-    -- --allowedTools takes several values, so the flags after it end the
-    -- list; the task mustn't come straight after it.
-    table.insert(words, "--allowedTools " .. util.shell_quote(table.concat(opts.allowed, ",")))
-  end
-  table.insert(words, "--name " .. util.shell_quote(opts.name))
+  local launch = launch_opts(opts.slug, opts.role)
+  local file
   if opts.prompt then
-    local gitdir = util.run({ "git", "-C", opts.dir, "rev-parse", "--absolute-git-dir" })
-    local file = gitdir .. "/" .. (opts.prompt_file or "rex-agent-prompt.md")
+    file = prompt_path(opts.dir, launch.prompt_file)
     local f = assert(io.open(file, "w"))
     f:write(util.trim(opts.prompt), "\n")
     f:close()
-    table.insert(words, '--append-system-prompt "$(cat ' .. util.shell_quote(file) .. ')"')
   end
-  if settings.permission_mode then
-    table.insert(words, "--permission-mode " .. util.shell_quote(settings.permission_mode))
-  end
-  if opts.task then table.insert(words, util.shell_quote(opts.task)) end
-  return table.concat(words, " ")
+  return command_line(launch, file, opts.task)
+end
+
+-- The command that starts Claude again in an agent's or team member's pane
+-- (an entry from M.list), with the flags it was first started with but
+-- without the task. It reuses the prompt file as written at the start, so
+-- editing the prompts in settings.lua doesn't change a running agent's role.
+function M.relaunch_line(a)
+  local launch = launch_opts(a.slug, a.role)
+  local file = prompt_path(a.worktree, launch.prompt_file)
+  return command_line(launch, util.exists(file) and file or nil, nil)
 end
 
 ---------------------------------------------------------------- agent_new
@@ -381,7 +414,7 @@ rex.action{
         cwd = dir,
         initial_input = M.claude_command_line{
           dir = dir,
-          name = name,
+          slug = name,
           prompt = settings.preamble and M.fill(settings.preamble, vars),
           task = task,
         } .. "\r",
@@ -436,6 +469,25 @@ rex.action{
   description = "Every agent and team member and its current state, most urgent first.",
   run = function(ctx, args)
     return { agents = M.list() }
+  end,
+}
+
+rex.action{
+  name = "agent_relaunch_command",
+  title = "Agent: Relaunch Command (JSON)",
+  category = "Orchestrator",
+  description = "How to start Claude again in an agent's or team member's pane, with the flags it was first " ..
+    "started with but without the task. The /restart skill adds --resume. Returns agent=false for a pane " ..
+    "that isn't an agent's.",
+  args = { block = "string?" },
+  run = function(ctx, args)
+    local block = args.block or ctx.block_id
+    for _, a in ipairs(M.list()) do
+      if a.live and a.agent_block == block then
+        return { agent = true, key = a.key, command = M.relaunch_line(a) }
+      end
+    end
+    return { agent = false }
   end,
 }
 

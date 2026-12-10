@@ -28,9 +28,6 @@ local team = settings.team
 local ROLES = { "master", "implementer", "tester", "reviewer" }
 local HUB = "master"
 
--- Rules for tools members may use without asking: messaging each other.
-local ALLOWED = { "Bash(rexo tell *)" }
-
 rex.action{
   name = "team_new",
   title = "Team: Start on a Task…",
@@ -48,12 +45,13 @@ rex.action{
     for _, role in ipairs(ROLES) do
       local vars = { role = role, team = name, worktree = dir, branch = branch, base = base, repo = repo }
       local prompt = agents.fill(team.prompts.shared .. "\n\n" .. team.prompts[role], vars)
+      -- The session name, prompt file and allowed tools (`rexo tell`) come
+      -- from agents.lua, which also rebuilds this line for /restart.
       local line = agents.claude_command_line{
         dir = dir,
-        name = role .. "@" .. name,
+        slug = name,
+        role = role,
         prompt = prompt,
-        prompt_file = "rex-team-" .. role .. ".md",
-        allowed = ALLOWED,
         task = (role == HUB) and task or nil,
       }
       panes[role] = rex.layout.block{

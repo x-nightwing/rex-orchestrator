@@ -203,7 +203,14 @@ into the pane's shell, so you're back in the same conversation on the newest ver
 
 - It needs `claude` to have been started from a shell in a Rex pane. Elsewhere it says so and
   tells you to `/exit` and `claude --resume <id>` by hand.
-- The new process is plain `claude --resume`: flags from the original launch aren't carried over.
+- An agent or team member comes back with the flags it started with: its name, its role prompt
+  (or the agent preamble), and, for a team member, permission to run `rexo tell`. The script
+  gets them from the `agent_relaunch_command` action, which rebuilds the launch line for its
+  pane without the task. The role prompt is the one written when the agent started, so editing
+  `team.prompts` doesn't change a running team. If the action can't be reached (say, before
+  `rexo reload`), the script stops instead of relaunching without them.
+- Any other Claude comes back as plain `claude --resume`: flags from its original launch aren't
+  carried over.
 - The watcher logs to `$TMPDIR/claude-restart-<session id>.log`.
 
 ## Layout
@@ -215,7 +222,8 @@ config/                     linked to ~/.config/rex
   projects.lua              your workspaces
   orchestrator/
     settings.lua            agent runner settings
-    agents.lua              agent_new, agent_status, agent_jump, agent_next, agent_finish
+    agents.lua              agent_new, agent_status, agent_jump, agent_next, agent_finish,
+                            agent_relaunch_command
     teams.lua               team_new, team_tell
     workspaces.lua          workspace_open
     util.lua                shared helpers

@@ -13,7 +13,9 @@ allowed-tools: Bash(~/.claude/skills/restart/restart.sh)
      first, then the script.
 2. End the turn with one short line, such as "Restarting into <installed version>, back
    in a moment." Don't call any more tools: the script waits for this turn to end, then
-   stops this process and types `claude --resume <session id>` into the pane's shell.
+   stops this process and types `claude --resume <session id>` into the pane's shell. An
+   orchestrator agent or team member is relaunched with its original flags (name, role prompt,
+   allowed tools) as well.
 
 If the script exits with an error, show the user its message. It ends with the
 manual way: `/exit`, then `claude --resume <session id>`.

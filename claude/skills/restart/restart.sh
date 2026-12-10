@@ -7,11 +7,15 @@
 # claude with SIGTERM, and types `claude --resume <session id>` into the shell
 # that started it. Its log is $TMPDIR/claude-restart-<session id>.log.
 #
+# An agent or team member that rexo started is relaunched with the flags it
+# started with (its name, role prompt and allowed tools), which the
+# orchestrator's agent_relaunch_command action rebuilds for its pane.
+#
 # install.sh links this directory to ~/.claude/skills/restart.
 set -eu
 
 if [ "${1:-}" = --watch ]; then
-	pid=$2 sid=$3 block=$4 transcript=$5 start=$6 rex=$7
+	pid=$2 sid=$3 block=$4 transcript=$5 start=$6 rex=$7 launch=$8
 
 	# Let the turn that ran this script finish, up to 2 minutes. Without a
 	# transcript there's no way to tell, so give it 5 seconds.
@@ -41,9 +45,9 @@ if [ "${1:-}" = --watch ]; then
 	done
 	sleep 0.5
 
-	"$rex" send -b "$block" "claude --resume $sid"
+	"$rex" send -b "$block" "$launch --resume $sid"
 	"$rex" send-key -b "$block" enter
-	echo "sent: claude --resume $sid"
+	echo "sent: $launch --resume $sid"
 	exit 0
 fi
 
@@ -71,6 +75,20 @@ case $parent_cmd in
 	;;
 esac
 
+# A plain `claude --resume` would drop an agent's flags: a team member would
+# lose its role and `rexo tell`. Ask the orchestrator whether this pane is an
+# agent's and how it was started. If it can't answer, stop rather than
+# relaunch without them.
+if ! info=$("$rex" do agent_relaunch_command --args "$(jq -n --arg b "$block" '{block: $b}')" 2>&1); then
+	echo "restart: couldn't ask the orchestrator how this pane's claude was started (try rexo reload): $info" >&2
+	echo "restart: to restart by hand, /exit, then run the command that started it with --resume $sid in place of the task" >&2
+	exit 1
+fi
+launch=claude
+if [ "$(printf '%s\n' "$info" | jq -r '.agent')" = true ]; then
+	launch=$(printf '%s\n' "$info" | jq -r '.command')
+fi
+
 transcript=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -n 1 || true)
 start=0
 [ -z "$transcript" ] || start=$(wc -l <"$transcript" | tr -d ' ')
@@ -81,8 +99,8 @@ installed=$(claude --version 2>/dev/null | awk '{print $1}' || true)
 
 # setsid puts the watcher in its own session, so it survives claude exiting.
 nohup /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die "exec: $!\n"' \
-	"$0" --watch "$pid" "$sid" "$block" "$transcript" "$start" "$rex" \
+	"$0" --watch "$pid" "$sid" "$block" "$transcript" "$start" "$rex" "$launch" \
 	</dev/null >"$log" 2>&1 &
 
 echo "running $running, installed ${installed:-unknown}"
-echo "claude restarts with --resume $sid once this turn ends (log: $log)"
+echo "claude restarts once this turn ends, as: $launch --resume $sid (log: $log)"
