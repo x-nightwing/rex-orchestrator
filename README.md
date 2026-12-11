@@ -155,6 +155,11 @@ itself, not just the prompts:
 Each member is allowed `Bash(rexo tell *)` without asking. Everything else follows your Claude
 Code permissions, as for any agent.
 
+Each role can run its own model. `team.models` in `config/orchestrator/settings.lua` passes
+`--model` per role. By default the master runs Opus with the 1M context window (`opus[1m]`),
+and the implementer, tester and reviewer run Sonnet. A role left out of `team.models` runs
+your Claude Code default model.
+
 Team members show up in `rexo agents`, `rexo jump`, the dashboard, and `alt+shift+cmd+j` as
 `<slug>/<role>`. A finished implementer, tester, or reviewer doesn't count as needing you,
 because it has reported to the master; a blocked one does. `rexo finish` closes the whole team.
@@ -204,11 +209,13 @@ into the pane's shell, so you're back in the same conversation on the newest ver
 - It needs `claude` to have been started from a shell in a Rex pane. Elsewhere it says so and
   tells you to `/exit` and `claude --resume <id>` by hand.
 - An agent or team member comes back with the flags it started with: its name, its role prompt
-  (or the agent preamble), and, for a team member, permission to run `rexo tell`. The script
-  gets them from the `agent_relaunch_command` action, which rebuilds the launch line for its
-  pane without the task. The role prompt is the one written when the agent started, so editing
-  `team.prompts` doesn't change a running team. If the action can't be reached (say, before
-  `rexo reload`), the script stops instead of relaunching without them.
+  (or the agent preamble), and, for a team member, permission to run `rexo tell` and its model.
+  The script gets them from the `agent_relaunch_command` action, which rebuilds the launch line
+  for its pane without the task. The role prompt is the one written when the agent started, so
+  editing `team.prompts` doesn't change a running team. The model, `permission_mode` and
+  `agent_command` are read from the settings at restart, so changes to them do take effect. If
+  the action can't be reached (say, before `rexo reload`), the script stops instead of
+  relaunching without them.
 - Any other Claude comes back as plain `claude --resume`: flags from its original launch aren't
   carried over.
 - The watcher logs to `$TMPDIR/claude-restart-<session id>.log`.

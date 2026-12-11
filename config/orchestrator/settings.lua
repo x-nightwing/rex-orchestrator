@@ -22,7 +22,8 @@ return {
   session = "Development Teams",
 
   -- The program to run and any fixed flags. The runner adds --name,
-  -- --append-system-prompt, --permission-mode (if set), and the task.
+  -- --model (a team member's, from team.models), --append-system-prompt,
+  -- --permission-mode (if set), and the task.
   agent_command = { "claude" },
 
   -- Claude Code permission mode for agents, e.g. "acceptEdits".
@@ -50,7 +51,8 @@ Don't push, open pull requests, or merge unless the user asks you to.]],
   -- worktree. The master (top left) gets the task and delegates to the
   -- implementer, tester, and reviewer with `rexo tell`; they report back to
   -- the master and never message each other. agent_command,
-  -- permission_mode and session above apply to every member.
+  -- permission_mode and session above apply to every member; each role's
+  -- model is set in team.models below.
   team = {
     -- Team tabs are labelled window_prefix .. slug, and branches are
     -- branch_prefix .. slug. Worktrees go where worktree_dir says.
@@ -59,6 +61,16 @@ Don't push, open pull requests, or merge unless the user asks you to.]],
 
     -- Switch to the new team's tab, with the master's pane focused.
     focus = true,
+
+    -- The Claude model for each role, passed as --model: an alias such as
+    -- "sonnet" or "opus", or a full model ID. A role that isn't listed uses
+    -- your Claude Code default (the model setting in ~/.claude/settings.json).
+    models = {
+      master = "opus[1m]",
+      implementer = "sonnet",
+      tester = "sonnet",
+      reviewer = "sonnet",
+    },
 
     -- Appended to each member's system prompt: `shared`, then the member's
     -- own. {role}, {team} (the slug), {worktree}, {branch}, {base} and

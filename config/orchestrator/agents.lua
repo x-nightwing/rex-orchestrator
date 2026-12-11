@@ -320,8 +320,9 @@ function M.fill(text, vars)
 end
 
 -- How Claude is started in one pane: its session name, the file its appended
--- prompt goes in, and the tools it may use without asking. A solo agent has
--- no role. A team member may run `rexo tell` to message its teammates.
+-- prompt goes in, the tools it may use without asking, and its model. A solo
+-- agent has no role. A team member may run `rexo tell` to message its
+-- teammates, and runs the model settings.team.models gives its role.
 local function launch_opts(slug, role)
   if role == nil then
     return { name = slug, prompt_file = "rex-agent-prompt.md" }
@@ -330,6 +331,7 @@ local function launch_opts(slug, role)
     name = role .. "@" .. slug,
     prompt_file = "rex-team-" .. role .. ".md",
     allowed = { "Bash(rexo tell *)" },
+    model = (settings.team.models or {})[role],
   }
 end
 
@@ -350,6 +352,9 @@ local function command_line(launch, prompt_file, task)
     table.insert(words, "--allowedTools " .. util.shell_quote(table.concat(launch.allowed, ",")))
   end
   table.insert(words, "--name " .. util.shell_quote(launch.name))
+  if launch.model then
+    table.insert(words, "--model " .. util.shell_quote(launch.model))
+  end
   if prompt_file then
     table.insert(words, '--append-system-prompt "$(cat ' .. util.shell_quote(prompt_file) .. ')"')
   end
@@ -385,6 +390,8 @@ end
 -- (an entry from M.list), with the flags it was first started with but
 -- without the task. It reuses the prompt file as written at the start, so
 -- editing the prompts in settings.lua doesn't change a running agent's role.
+-- agent_command, permission_mode and team.models are read now, though, so a
+-- change to those takes effect when the agent restarts.
 function M.relaunch_line(a)
   local launch = launch_opts(a.slug, a.role)
   local file = prompt_path(a.worktree, launch.prompt_file)
