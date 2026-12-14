@@ -9,6 +9,9 @@
 -- Agents are remembered in ~/.local/state/rex-orchestrator/agents.json, so
 -- their worktrees can still be cleaned up after their tabs are closed. A
 -- team (teams.lua) is one record there with several members, one per pane.
+-- An agent or team that has to work in another repository gets a worktree
+-- there from agent_worktree, which adds it to the record's extra_worktrees,
+-- so agent_finish removes it with the agent's own.
 --
 -- The module returns the pieces teams.lua builds on.
 
@@ -250,11 +253,14 @@ function M.repo_and_task(ctx, args, kind)
   return repo, task
 end
 
--- A slug, branch and worktree directory that don't exist yet, and no other
--- agent or team uses.
-local function unique_target(repo, slug, branch_prefix)
+-- A slug, branch and worktree directory that don't exist yet. With
+-- any_slug, the slug may be one an agent or team already has (an extra
+-- worktree takes its agent's slug); otherwise no other agent or team uses it.
+local function unique_target(repo, slug, branch_prefix, any_slug)
   local used = {}
-  for _, a in ipairs(load_agents()) do used[a.slug] = true end
+  if not any_slug then
+    for _, a in ipairs(load_agents()) do used[a.slug] = true end
+  end
   local n = 1
   while true do
     local name = (n == 1) and slug or (slug .. "-" .. n)
@@ -269,10 +275,10 @@ local function unique_target(repo, slug, branch_prefix)
 end
 
 -- Make a branch and a worktree for a task. Returns the slug, branch,
--- worktree directory and base.
-function M.add_worktree(repo, task, base, branch_prefix)
+-- worktree directory and base. any_slug is unique_target's.
+function M.add_worktree(repo, task, base, branch_prefix, any_slug)
   base = base or util.run({ "git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD" })
-  local name, branch, dir = unique_target(repo, util.slug(task), branch_prefix)
+  local name, branch, dir = unique_target(repo, util.slug(task), branch_prefix, any_slug)
   util.mkdir_p(util.dirname(dir))
   util.run({ "git", "-C", repo, "worktree", "add", "-b", branch, dir, base })
   return name, branch, dir, base
@@ -322,15 +328,20 @@ end
 -- How Claude is started in one pane: its session name, the file its appended
 -- prompt goes in, the tools it may use without asking, and its model. A solo
 -- agent has no role. A team member may run `rexo tell` to message its
--- teammates, and runs the model settings.team.models gives its role.
+-- teammates, and runs the model settings.team.models gives its role. A solo
+-- agent and a team's master may run `rexo worktree`, which their prompts say
+-- to do only once the user agrees.
 local function launch_opts(slug, role)
+  local worktree_tool = "Bash(rexo worktree *)"
   if role == nil then
-    return { name = slug, prompt_file = "rex-agent-prompt.md" }
+    return { name = slug, prompt_file = "rex-agent-prompt.md", allowed = { worktree_tool } }
   end
+  local allowed = { "Bash(rexo tell *)" }
+  if role == "master" then table.insert(allowed, worktree_tool) end
   return {
     name = role .. "@" .. slug,
     prompt_file = "rex-team-" .. role .. ".md",
-    allowed = { "Bash(rexo tell *)" },
+    allowed = allowed,
     model = (settings.team.models or {})[role],
   }
 end
@@ -566,6 +577,99 @@ rex.action{
   end,
 }
 
+---------------------------------------------------------------- more worktrees
+
+-- An agent's or team's worktrees: its own first, then any extra ones.
+local function worktrees_of(a)
+  local trees = { { repo = a.repo, worktree = a.worktree, branch = a.branch } }
+  for _, t in ipairs(a.extra_worktrees or {}) do table.insert(trees, t) end
+  return trees
+end
+
+-- The slug of the agent or team that has this worktree, or nil.
+local function tracked_by(dir)
+  for _, r in ipairs(load_agents()) do
+    for _, t in ipairs(worktrees_of(r)) do
+      if t.worktree == dir then return r.slug end
+    end
+  end
+end
+
+-- The agent or team named, or else the one whose pane the request comes
+-- from: a team member's, a solo agent's, or a solo agent's shell.
+local function find_owner(ctx, name)
+  for _, a in ipairs(M.list()) do
+    if name then
+      if a.slug == name or a.key == name or a.id == name then return a end
+    elseif ctx.block_id and a.live and (a.agent_block == ctx.block_id or a.shell_block == ctx.block_id) then
+      return a
+    end
+  end
+  if name then error("there's no agent or team " .. name .. ".", 0) end
+  error("this pane isn't an agent's. Run rexo worktree from an agent's or team member's pane, " ..
+    "or name the agent or team with --agent.", 0)
+end
+
+rex.action{
+  name = "agent_worktree",
+  title = "Agent: Add a Worktree in Another Repository",
+  category = "Orchestrator",
+  keywords = "worktree repository repo extra team track",
+  description = "Give an agent or team a worktree in another repository, on a branch named like its own, or track a " ..
+    "worktree that already exists, so finishing the agent removes it too. path is the repository, or the " ..
+    "existing worktree. Run it from the agent's pane as rexo worktree PATH, or name the agent or team.",
+  args = { path = "string", agent = "string?", base = "string?", name = "string?" },
+  run = function(ctx, args)
+    local owner = find_owner(ctx, args.agent)
+    local path = util.expand(util.trim(args.path))
+    if path == nil or path:sub(1, 1) ~= "/" then
+      error("give the repository as an absolute path, not " .. args.path, 0)
+    end
+    local top = util.git_root(path)
+    if top == nil then error("not a git repository: " .. path, 0) end
+    local git_dir = util.run({ "git", "-C", top, "rev-parse", "--path-format=absolute", "--git-dir" })
+    local common = util.run({ "git", "-C", top, "rev-parse", "--path-format=absolute", "--git-common-dir" })
+
+    local tree
+    if git_dir ~= common then
+      -- Already a worktree: track it. Its repository is the main worktree,
+      -- which `git worktree list` gives first.
+      local who = tracked_by(top)
+      if who then error(top .. " is already tracked, by " .. who .. ".", 0) end
+      local repo = util.run({ "git", "-C", top, "worktree", "list", "--porcelain" }):match("^worktree ([^\n]+)")
+      tree = {
+        repo = repo,
+        worktree = top,
+        branch = util.try({ "git", "-C", top, "symbolic-ref", "--short", "-q", "HEAD" }),
+        adopted = true,
+      }
+    else
+      if util.try({ "git", "-C", top, "rev-parse", "--verify", "--quiet", "HEAD" }) == nil then
+        error(util.basename(top) .. " has no commits yet.", 0)
+      end
+      local prefix = owner.role and settings.team.branch_prefix or settings.branch_prefix
+      local name = owner.slug
+      if args.name and util.trim(args.name) ~= "" then name = args.name end
+      local _, branch, dir, base = M.add_worktree(top, name, args.base, prefix, true)
+      tree = { repo = top, worktree = dir, branch = branch, base = base }
+    end
+
+    -- Read the state file again: other actions may have run while git did.
+    local records = load_agents()
+    for _, r in ipairs(records) do
+      if r.id == owner.id then
+        r.extra_worktrees = r.extra_worktrees or {}
+        table.insert(r.extra_worktrees, tree)
+        save_agents(records)
+        return { agent = owner.slug, team = (owner.role ~= nil), repo = tree.repo, worktree = tree.worktree,
+          branch = tree.branch, base = tree.base, adopted = tree.adopted or false }
+      end
+    end
+    if not tree.adopted then M.remove_worktree(tree.repo, tree.worktree, tree.branch) end
+    error(owner.slug .. " was finished while its worktree was being made, so nothing was added.", 0)
+  end,
+}
+
 ---------------------------------------------------------------- finish
 
 rex.action{
@@ -592,41 +696,53 @@ rex.action{
       end
     end
 
+    local trees = worktrees_of(a)
     local remove = args.remove_worktree
     if remove == nil then
+      local what, kept = "the worktree", "Keeps branch " .. a.branch
+      if #trees > 1 then
+        what, kept = "its " .. #trees .. " worktrees", "Keeps their branches"
+      end
       local choice = util.pick(ctx, {
         title = "Finish " .. a.slug,
         items = {
-          { id = "remove", title = "Close the tab and remove the worktree",
-            subtitle = "Keeps branch " .. a.branch, icon = "branch" },
-          { id = "keep", title = "Close the tab, keep the worktree",
-            subtitle = a.worktree, icon = "folder" },
+          { id = "remove", title = "Close the tab and remove " .. what,
+            subtitle = kept, icon = "branch" },
+          { id = "keep", title = "Close the tab, keep " .. what,
+            subtitle = a.worktree .. (#trees > 1 and (" and " .. (#trees - 1) .. " more") or ""), icon = "folder" },
         },
       }, { cmd = "finish --ask " .. util.shell_quote(a.slug) })
       if choice == nil then return end
       remove = (choice == "remove")
     end
 
-    local present = util.exists(a.worktree)
-    if remove and present then
-      -- Check before closing anything, so a refusal leaves the agent running.
-      local dirty = util.try({ "git", "-C", a.worktree, "status", "--porcelain" })
-      if dirty == nil then
-        error("can't read git status in " .. a.worktree, 0)
-      elseif dirty ~= "" then
-        error(a.slug .. " has uncommitted changes in " .. a.worktree ..
-          ". Commit or discard them, or finish it keeping the worktree.", 0)
+    if remove then
+      -- Check every worktree before removing or closing anything, so a
+      -- refusal leaves the agent as it was.
+      for _, t in ipairs(trees) do
+        if util.exists(t.worktree) then
+          local dirty = util.try({ "git", "-C", t.worktree, "status", "--porcelain" })
+          if dirty == nil then
+            error("can't read git status in " .. t.worktree, 0)
+          elseif dirty ~= "" then
+            error(a.slug .. " has uncommitted changes in " .. t.worktree ..
+              ". Commit or discard them, or finish it keeping its worktrees.", 0)
+          end
+        end
       end
     end
 
     -- Clean up first and close the tab last: when the agent finishes itself
     -- (rexo finish from its own shell), closing the tab ends the request,
-    -- and the server stops the action there.
+    -- and the server stops the action there. A removal that fails leaves
+    -- the record, so finishing again removes the rest.
     if remove then
-      if present then
-        util.run({ "git", "-C", a.repo, "worktree", "remove", a.worktree })
-      else
-        util.try({ "git", "-C", a.repo, "worktree", "prune" })
+      for _, t in ipairs(trees) do
+        if util.exists(t.worktree) then
+          util.run({ "git", "-C", t.repo, "worktree", "remove", t.worktree })
+        else
+          util.try({ "git", "-C", t.repo, "worktree", "prune" })
+        end
       end
       forget(a.id)
     end
@@ -636,7 +752,12 @@ rex.action{
       local _, err = rex.session.close_window{ session_id = a.session_id, window_id = a.id }
       if err ~= nil then error(err, 0) end
     end
-    return { id = a.id, slug = a.slug, team = (a.role ~= nil), branch = a.branch, worktree_removed = remove }
+    local branches = {}
+    for _, t in ipairs(trees) do
+      if t.branch then table.insert(branches, { repo = util.basename(t.repo), branch = t.branch }) end
+    end
+    return { id = a.id, slug = a.slug, team = (a.role ~= nil), branch = a.branch, branches = branches,
+      worktree_removed = remove, worktrees = #trees }
   end,
 }
 

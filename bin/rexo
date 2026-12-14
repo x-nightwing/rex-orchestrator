@@ -8,7 +8,11 @@
 #   rexo agents                                              list agents (and team members) and their state
 #   rexo jump                                                choose an agent to go to
 #   rexo next                                                go to the agent that needs you
-#   rexo finish [AGENT|TEAM] [--keep-worktree | --ask]       close an agent or team (and its worktree)
+#   rexo finish [AGENT|TEAM] [--keep-worktree | --ask]       close an agent or team (and its worktrees)
+#   rexo worktree [--base REF] [--name NAME] [--agent AGENT|TEAM] DIR
+#                                                            give an agent or team (from its pane, or
+#                                                            --agent) a worktree of the repo at DIR, or
+#                                                            track DIR if it's a worktree already
 #   rexo ws [NAME]                                           open a project workspace
 #   rexo dash                                                live agent board
 #   rexo check | reload                                      validate / reload the Rex config
@@ -30,7 +34,7 @@ done
 root=$(cd "$(dirname "$self")/.." && pwd -P)
 
 usage() {
-  sed -n '2,18p' "$self" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "$self" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -247,9 +251,40 @@ case $cmd in
     keep=false
     [ "$mode" = keep ] && keep=true
     out=$(rex do agent_finish --args "$(jq -n --arg id "$id" --argjson keep "$keep" '{id: $id, remove_worktree: ($keep | not)}')")
-    printf '%s\n' "$out" |
-      jq -r '"finished \(.slug)" + (if .worktree_removed then "; removed its worktree" else "; kept its worktree" end) + ", kept branch \(.branch)"'
+    printf '%s\n' "$out" | jq -r '
+      "finished \(.slug); \(if .worktree_removed then "removed" else "kept" end) "
+      + if (.worktrees // 1) > 1 then
+          "its \(.worktrees) worktrees, kept their branches:"
+          + ([.branches[] | "\n  \(.branch) in \(.repo)"] | join(""))
+        else "its worktree, kept branch \(.branch)" end'
     if [ "${REXO_HOLD:-}" = 1 ]; then sleep 1; fi
+    ;;
+
+  worktree|wt)
+    base="" name="" agent=""
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --base) base=$2; shift 2 ;;
+        --name) name=$2; shift 2 ;;
+        --agent) agent=$2; shift 2 ;;
+        --) shift; break ;;
+        -*) die "worktree: unknown option $1" ;;
+        *) break ;;
+      esac
+    done
+    [ $# -eq 1 ] || die "worktree: give one repository (or worktree) directory, e.g. rexo worktree ~/code/api"
+    # The action runs in the server, so send an absolute path.
+    dir=$(cd "$1" 2>/dev/null && pwd -P) || die "worktree: no such directory: $1"
+    args=$(jq -n --arg path "$dir" --arg base "$base" --arg name "$name" --arg agent "$agent" \
+      '{path: $path}
+       + (if $base != "" then {base: $base} else {} end)
+       + (if $name != "" then {name: $name} else {} end)
+       + (if $agent != "" then {agent: $agent} else {} end)')
+    out=$(rex do agent_worktree --args "$args")
+    printf '%s\n' "$out" | jq -r '
+      if .adopted then "\(.agent) now tracks \(.worktree)" + (if .branch then " (branch \(.branch))" else "" end)
+      else "made \(.worktree) for \(.agent), on branch \(.branch) from \(.base)" end
+      + "\nrexo finish \(.agent) removes it, keeping the branch."'
     ;;
 
   ws|workspace)

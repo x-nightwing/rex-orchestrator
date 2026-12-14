@@ -108,6 +108,28 @@ trusts the whole repository, so later worktrees of that repo don't ask again.
 `finish` refuses to remove a worktree that has uncommitted changes, and it never deletes the
 branch. Merge or delete branches yourself.
 
+### Work in another repository
+
+An agent or team whose task spills into another repository gets a worktree there with
+`rexo worktree`, run from its own pane:
+
+```sh
+git -C ~/code/web fetch origin
+rexo worktree --base origin/main ~/code/web              # ~/code/web.worktrees/<slug>, branch agent/<slug> or team/<slug>
+rexo worktree --base origin/main --name deps ~/code/web  # a second one in the same repo
+rexo worktree --agent add-rate-limiting ~/code/web       # from your own terminal, naming the agent or team
+rexo worktree --agent add-rate-limiting ~/code/web.worktrees/old-work   # track a worktree that already exists
+```
+
+The new worktree is added to the agent's record, so `rexo finish` removes it along with the
+agent's own: it checks all of them for uncommitted changes first, and keeps every branch. Without
+`--base` it starts from the repo's checked-out branch, which may be behind `origin`.
+
+The prompts tell a solo agent, and a team's master, to ask you before working in another
+repository, and then to use `rexo worktree` rather than `git worktree add` or the repo's own
+checkout. Both may run `rexo worktree` without a permission prompt; the other team members
+can't.
+
 Agents and teams are tracked in `~/.local/state/rex-orchestrator/agents.json`.
 
 Tune the runner in `config/orchestrator/settings.lua`: worktree location, branch prefix,
@@ -152,8 +174,9 @@ itself, not just the prompts:
   the text as a shell command. The error tells the sender why, so it can try again or tell you.
 - It works only from a team agent's pane; it knows who's sending from the pane it runs in.
 
-Each member is allowed `Bash(rexo tell *)` without asking. Everything else follows your Claude
-Code permissions, as for any agent.
+Each member is allowed `Bash(rexo tell *)` without asking, and the master `Bash(rexo worktree *)`
+as well (see [Work in another repository](#work-in-another-repository)). Everything else follows
+your Claude Code permissions, as for any agent.
 
 Each role can run its own model. `team.models` in `config/orchestrator/settings.lua` passes
 `--model` per role. By default the master runs Opus with the 1M context window (`opus[1m]`),
@@ -230,7 +253,7 @@ config/                     linked to ~/.config/rex
   orchestrator/
     settings.lua            agent runner settings
     agents.lua              agent_new, agent_status, agent_jump, agent_next, agent_finish,
-                            agent_relaunch_command
+                            agent_worktree, agent_relaunch_command
     teams.lua               team_new, team_tell
     workspaces.lua          workspace_open
     util.lua                shared helpers
