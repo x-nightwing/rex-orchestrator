@@ -22,6 +22,8 @@
 #                                                            origin's default branch; --apply removes
 #                                                            them and their local branches
 #   rexo ws [NAME]                                           open a project workspace
+#   rexo guard                                               Claude Code hook agents run before each Bash
+#                                                            command: refuses git worktree add
 #   rexo dash                                                live agent board
 #   rexo check | reload                                      validate / reload the Rex config
 #   rexo --version                                           git commit of this rex-orchestrator checkout
@@ -42,7 +44,7 @@ done
 root=$(cd "$(dirname "$self")/.." && pwd -P)
 
 usage() {
-  sed -n '2,30p' "$self" | sed 's/^# \{0,1\}//'
+  sed -n '2,32p' "$self" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -153,6 +155,67 @@ agent_menu_lines() {
     else
       .agents[] | select(.live) | line(.key; .key)
     end'
+}
+
+############################################################ guard
+#
+# rexo guard is a Claude Code PreToolUse hook for Bash. Agents and team
+# members get it through --settings (GUARD_SETTINGS in agents.lua), so it
+# doesn't touch your own Claude sessions. It refuses `git worktree add`, so
+# an agent's worktrees all come from `rexo worktree`, which records them for
+# finish and cleanup. It reads the hook's JSON on stdin; exit 2 blocks the
+# command and shows Claude what it printed on stderr.
+
+# Whether any command in the shell text on stdin is `git ... worktree add`.
+# It splits the text into simple commands at ; & | ( ) { } ` and newlines,
+# skips leading VAR=value words and wrappers such as env, then git's global
+# options (-C DIR, -c NAME=VALUE, --git-dir DIR, ...). That catches the usual
+# forms, but it's a guardrail, not a sandbox: sh -c '...' gets past it.
+worktree_add() {
+  awk '
+    function ltrim(s) { sub(/^[ \t!]+/, "", s); return s }
+    # The first word of s, which may be quoted.
+    function first(s) {
+      if (match(s, "^\"[^\"]*\"[^ \t]*") || match(s, "^\047[^\047]*\047[^ \t]*") || match(s, "^[^ \t]+"))
+        return substr(s, 1, RLENGTH)
+      return ""
+    }
+    function rest(s, w) { return ltrim(substr(s, length(w) + 1)) }
+    function is_add(s,   w) {
+      s = ltrim(s)
+      for (w = first(s); w ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || w ~ /^(env|command|exec|time|nohup|sudo|xargs)$/; w = first(s))
+        s = rest(s, w)
+      if (w !~ /^([^ \t]*\/)?git$/) return 0
+      s = rest(s, w)
+      for (w = first(s); w ~ /^-/; w = first(s)) {
+        s = rest(s, w)
+        if (w ~ /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix)$/) s = rest(s, first(s))
+      }
+      return w == "worktree" && first(rest(s, w)) == "add"
+    }
+    {
+      line = $0
+      gsub(/[;&|(){}`]/, "\n", line)
+      n = split(line, cmds, "\n")
+      for (i = 1; i <= n; i++) if (is_add(cmds[i])) found = 1
+    }
+    END { exit !found }'
+}
+
+guard() {
+  # Anything unexpected lets the command through: this only steers agents.
+  cmdline=$(jq -r 'if .tool_name == "Bash" then .tool_input.command // "" else "" end' 2>/dev/null) || exit 0
+  printf '%s\n' "$cmdline" | worktree_add || exit 0
+  cat >&2 <<'EOF'
+rexo guard blocked this: agents don't run git worktree add, because a worktree made that way isn't
+recorded, so rexo finish and rexo cleanup don't know it belongs to you.
+- For work in another repository, ask the user first. Once they agree, run:
+    git -C <repo> fetch origin
+    rexo worktree <repo> --base origin/<its default branch>      (--name NAME for a second one)
+  It makes the worktree, records it as yours, and prints where it is.
+- If the worktree already exists, record it as yours: rexo worktree <its path>
+EOF
+  exit 2
 }
 
 ############################################################ cleanup
@@ -849,6 +912,7 @@ case $cmd in
         --base) base=$2; shift 2 ;;
         --name) name=$2; shift 2 ;;
         --agent) agent=$2; shift 2 ;;
+        -h|--help) usage ;;
         --) shift; break ;;
         -*) die "worktree: unknown option $1" ;;
         *) break ;;
@@ -870,6 +934,7 @@ case $cmd in
     ;;
 
   cleanup) cleanup "$@" ;;
+  guard) guard ;;
 
   ws|workspace)
     name=${1:-}

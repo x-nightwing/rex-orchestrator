@@ -351,6 +351,12 @@ local function launch_opts(slug, role)
   }
 end
 
+-- Settings every agent and team member gets on top of your own: a hook that
+-- runs `rexo guard` before each Bash command. It refuses `git worktree add`,
+-- whatever the prompts say, so an agent's worktrees all come from `rexo
+-- worktree` and finish and cleanup know about them.
+local GUARD_SETTINGS = '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rexo guard"}]}]}}'
+
 -- The appended prompt goes in a file in the worktree's private git directory,
 -- so the typed line stays short and `git worktree remove` cleans it up.
 local function prompt_path(dir, file)
@@ -368,6 +374,7 @@ local function command_line(launch, prompt_file, task)
     table.insert(words, "--allowedTools " .. util.shell_quote(table.concat(launch.allowed, ",")))
   end
   table.insert(words, "--name " .. util.shell_quote(launch.name))
+  table.insert(words, "--settings " .. util.shell_quote(GUARD_SETTINGS))
   if launch.model then
     table.insert(words, "--model " .. util.shell_quote(launch.model))
   end

@@ -155,6 +155,15 @@ repository, and then to use `rexo worktree` rather than `git worktree add` or th
 checkout. Both may run `rexo worktree` without a permission prompt; the other team members
 can't.
 
+Prompts alone don't hold, though: a resumed agent with a long history of `git worktree add` went
+on using it. So every agent and team member also starts with a Claude Code hook, passed with
+`--settings` so your own sessions don't get it, that runs `rexo guard` before each Bash command.
+It refuses `git worktree add`, after `cd … &&`, with `-C DIR`, inside a function or a
+subshell, and tells the agent to use `rexo worktree` instead. Everything else, `git worktree
+list` and `remove` included, goes through. It's a guardrail rather than a sandbox: `sh -c
+'…'` gets past it. A team that was started before the hook existed picks it up the next time
+it's resumed or restarted (`/restart`), since both rebuild the launch line.
+
 Agents and teams are tracked in `~/.local/state/rex-orchestrator/agents.json`.
 
 Tune the runner in `config/orchestrator/settings.lua`: worktree location, branch prefix,
