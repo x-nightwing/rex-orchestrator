@@ -19,8 +19,9 @@
 #                                                            track DIR if it's a worktree already
 #   rexo cleanup [--apply] [--keep-branches] [--no-fetch] [DIR...]
 #                                                            list worktrees whose work is merged into
-#                                                            origin's default branch; --apply removes
-#                                                            them and their local branches
+#                                                            origin's default branch, and agent and team
+#                                                            branches left without one; --apply removes
+#                                                            them and deletes the merged branches
 #   rexo ws [NAME]                                           open a project workspace
 #   rexo guard                                               Claude Code hook agents run before each Bash
 #                                                            command: refuses git worktree add
@@ -44,7 +45,7 @@ done
 root=$(cd "$(dirname "$self")/.." && pwd -P)
 
 usage() {
-  sed -n '2,32p' "$self" | sed 's/^# \{0,1\}//'
+  sed -n '2,33p' "$self" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -285,8 +286,25 @@ busy() {
 # (fetching first, unless --no-fetch) and, when origin is on GitHub, its
 # owner/name. Sets r_repo, r_default, r_gh, r_problem (why none of its
 # worktrees can be checked) and r_stale (why origin may be out of date).
+# Remembers them, so a repository is fetched once a run.
 repo_setup() {
   r_repo=$1 r_default="" r_gh="" r_problem="" r_stale=""
+  if seen=$(awk -F '\t' -v r="$1" '$1 == r { print; exit }' "$tmp/setups") && [ -n "$seen" ]; then
+    # - for an empty field, since read merges adjacent tabs.
+    IFS=$tab read -r r_repo r_default r_gh r_problem r_stale <<EOF
+$seen
+EOF
+    [ "$r_default" != - ] || r_default=""
+    [ "$r_gh" != - ] || r_gh=""
+    [ "$r_problem" != - ] || r_problem=""
+    [ "$r_stale" != - ] || r_stale=""
+    return 0
+  fi
+  repo_setup_once "$1"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "${r_default:--}" "${r_gh:--}" "${r_problem:--}" "${r_stale:--}" >>"$tmp/setups"
+}
+
+repo_setup_once() {
   if [ ! -d "$1" ]; then
     r_problem="the repository $1 is gone"
     return 0
@@ -486,6 +504,10 @@ check_worktree() {
 # Checks first that nothing changed since it was checked, then deletes the
 # local branches that were found merged, unless --keep-branches.
 remove_item() {
+  if [ "$(printf '%s\n' "$1" | jq -r .kind)" = branch ]; then
+    remove_branch "$1"
+    return
+  fi
   ri_label=$(printf '%s\n' "$1" | jq -r .label)
   ri_slug=$(printf '%s\n' "$1" | jq -r '.slug // ""')
   printf '%s\n' "$1" | jq -r '.worktrees[] | [.repo, .path, .name, .head, .branch, .merged]
@@ -559,8 +581,75 @@ remove_item() {
   done 4<"$tmp/item"
 }
 
+############################ leftover branches
+#
+# Agent and team branches (named with the prefixes from settings.lua) that
+# no worktree has any more: what rexo finish and git worktree remove leave
+# behind. Cleanup deletes those merged by the same rules as a worktree's.
+
+# The repositories a directory stands for when looking for leftover
+# branches: the repository it is, or each one directly inside it. Unlike
+# repos_in, it doesn't need a <repo>.worktrees folder, since removing a
+# repository's last worktree can take that folder with it.
+child_repos() {
+  main_repo "$1" && return 0
+  for sub in "$1"/*/; do
+    [ -d "$sub" ] || continue
+    main_repo "${sub%/}" || true
+  done
+}
+
+# REPO's agent and team branches that no worktree has checked out and no
+# tracked agent or team has (those go with their worktrees), one per line:
+# repo, branch, commit.
+leftover_branches() {
+  lb_repo=$1
+  set --
+  for p in $prefixes; do set -- "$@" "refs/heads/$p*"; done
+  [ $# -gt 0 ] || return 0
+  {
+    git -C "$lb_repo" worktree list --porcelain 2>/dev/null | sed -n "s#^branch refs/heads/#used$tab#p"
+    awk -F '\t' -v r="$lb_repo" '$1 == r { print "used\t" $2 }' "$tmp/tracked_branches"
+    git -C "$lb_repo" for-each-ref --format="ref$tab%(refname:short)$tab%(objectname)" "$@" 2>/dev/null
+  } | awk -F '\t' -v OFS='\t' -v r="$lb_repo" '
+    $1 == "used" { used[$2] = 1; next }
+    $1 == "ref" && !($2 in used) { print r, $2, $3 }'
+}
+
+# Decide whether a leftover branch can go, and add the verdict to
+# $tmp/branch_results as a line of JSON.
+check_branch() {
+  merged_check "$1" "$3" "$2"
+  ok=$m_ok
+  # Never the default branch, whatever it's called.
+  [ "$2" != "$r_default" ] || ok=false
+  jq -nc --arg repo "$1" --arg branch "$2" --arg head "$3" --argjson ok "$ok" --arg why "$m_why" \
+    '{kind: "branch", repo: $repo, branch: $branch, head: $head, ok: $ok, why: $why}' >>"$tmp/branch_results"
+}
+
+# Delete a leftover branch, if it hasn't moved since it was checked. git
+# refuses too if a worktree has checked it out since.
+remove_branch() {
+  rb=$(printf '%s\n' "$1" | jq -r '[.repo, .branch, .head] | @tsv')
+  IFS=$tab read -r repo branch head <<EOF
+$rb
+EOF
+  where=$(basename "$repo")
+  if ! tip=$(git -C "$repo" rev-parse --verify --quiet "refs/heads/$branch" 2>/dev/null); then
+    echo "branch $branch in $where is gone already"
+  elif [ "$tip" != "$head" ]; then
+    echo "kept branch $branch in $where: it has new commits"
+  elif out=$(git -C "$repo" branch -D "$branch" 2>&1); then
+    echo "deleted branch $branch in $where (was $(printf '%.10s' "$head"))"
+  else
+    echo "couldn't delete branch $branch in $where: $out"
+    return 1
+  fi
+}
+
 # Each agent and team that has a worktree in the repositories being cleaned
-# up, then each untracked worktree, with whether it can go.
+# up, then each untracked worktree, then each leftover branch, with whether
+# it can go.
 items_jq() {
   cat <<'JQ'
 def arr: if type == "array" then . else [] end;
@@ -592,6 +681,7 @@ def shown:
   ]
   + [ $results[] | select(.slug == "") | . + {name: shown}
       | {kind: "worktree", label: .name, ok, worktrees: [.]} ]
+  + [ $branches[] | . + {label: "branch \(.branch) in \(.repo | split("/") | last)"} ]
 JQ
 }
 
@@ -606,26 +696,34 @@ def wt($in):
     else "" end);
 def item:
   if .kind == "worktree" then .worktrees[0] | wt("  ")
+  elif .kind == "branch" then "  \(.repo | split("/") | last)  \(.branch)  (no worktree)\n      \(.why)"
   else "  \(.label)" + (if (.why // "") != "" then ": \(.why)" elif .ok then " (rexo finish)" else "" end)
     + ([.worktrees[] | "\n" + wt("    ")] | join(""))
   end;
 map(select(.ok)) as $go
 | map(select(.ok | not)) as $keep
-| ([$go[].worktrees[]] | length) as $n
-| ([$go[].worktrees[] | select(.merged)] | length) as $nb
+| ([$go[] | (.worktrees // [])[]] | length) as $n
+| ([$go[] | (.worktrees // [])[] | select(.merged)] | length) as $nb
+| ([$go[] | select(.kind == "branch")] | length) as $nl
 | [ (if ($go | length) > 0 then
       "\(if $apply then "Removing" else "Would remove" end):\n" + ($go | map(item) | join("\n"))
     else empty end),
     (if ($keep | length) > 0 then "Keeping:\n" + ($keep | map(item) | join("\n")) else empty end),
     (if length == 0 then
-      "No worktrees to clean up in \($nrepos) \(if $nrepos == "1" then "repository" else "repositories" end)."
+      "No worktrees or leftover agent branches to clean up in \($nrepos) "
+      + "\(if $nrepos == "1" then "repository" else "repositories" end)."
     elif ($go | length) == 0 then "Nothing to remove."
     elif $apply then empty
-    else "Dry run, so nothing was changed. With --apply, rexo cleanup removes \($n) worktree"
-      + (if $n == 1 then "" else "s" end)
-      + (if $nb > 0 and ($keep_branches | not) then
-          " and deletes \(if $nb == 1 then "its merged local branch" else "their \($nb) merged local branches" end)"
-        else "" end)
+    else "Dry run, so nothing was changed. With --apply, rexo cleanup "
+      + ([ (if $n > 0 then
+              "removes \($n) worktree" + (if $n == 1 then "" else "s" end)
+              + (if $nb > 0 and ($keep_branches | not) then
+                  " and deletes \(if $nb == 1 then "its merged local branch" else "their \($nb) merged local branches" end)"
+                else "" end)
+            else empty end),
+           (if $nl > 0 then
+              "deletes \(if $nl == 1 then "1 merged branch" else "\($nl) merged branches" end) that no worktree has"
+            else empty end) ] | join(", and "))
       + "."
     end) ]
 | join("\n\n")
@@ -663,13 +761,16 @@ cleanup() {
   if [ -s "$tmp/dirs" ]; then
     while IFS= read -r d; do
       found=$(repos_in "$d")
-      [ -n "$found" ] || die "cleanup: $d isn't a repository, and has no <repo>.worktrees folders in it"
+      if [ -z "$found" ] && [ -z "$(child_repos "$d")" ]; then
+        die "cleanup: $d isn't a repository, and has none directly inside it"
+      fi
       printf '%s\n' "$found" >>"$tmp/repos"
     done <"$tmp/dirs"
   else
     jq -r '.agents[]?.worktrees[]?.repo' "$tmp/info.json" >>"$tmp/repos"
     jq -r '.scan[]?' "$tmp/info.json" | while IFS= read -r d; do
       if real=$(cd "$d" 2>/dev/null && pwd -P); then
+        printf '%s\n' "$real" >>"$tmp/dirs"
         repos_in "$real"
       else
         echo "rexo: cleanup: $d (cleanup_scan in settings.lua) doesn't exist" >&2
@@ -707,16 +808,40 @@ cleanup() {
   ' "$tmp/tracked" "$tmp/listing" | sort -t "$tab" -k1,1 -k2,2 >"$tmp/candidates"
 
   : >"$tmp/results"
+  : >"$tmp/setups"
   r_repo="" r_default=""
   while IFS=$tab read -r repo wpath head branch flags slug <&3; do
     check_worktree "$repo" "$wpath" "$head" "$branch" "$flags" "$slug"
   done 3<"$tmp/candidates"
   progress
 
+  # Leftover agent and team branches, in the repositories above and in each
+  # one directly inside the directories given (or cleanup_scan). Not with
+  # --keep-branches.
+  : >"$tmp/branch_results"
+  cp "$tmp/repos" "$tmp/branch_repos"
+  if [ "$keep_branches" = false ]; then
+    prefixes=$(jq -r '.branch_prefixes[]?' "$tmp/info.json")
+    jq -r '.agents[]?.worktrees[]? | select((.branch // "") != "") | [.repo, .branch] | @tsv' \
+      "$tmp/info.json" >"$tmp/tracked_branches"
+    while IFS= read -r d; do
+      child_repos "$d"
+    done <"$tmp/dirs" >>"$tmp/branch_repos"
+    sort -u -o "$tmp/branch_repos" "$tmp/branch_repos"
+    : >"$tmp/branch_candidates"
+    while IFS= read -r repo; do
+      [ -n "$repo" ] && leftover_branches "$repo" >>"$tmp/branch_candidates"
+    done <"$tmp/branch_repos"
+    while IFS=$tab read -r repo branch head <&3; do
+      check_branch "$repo" "$branch" "$head"
+    done 3<"$tmp/branch_candidates"
+    progress
+  fi
+
   jq -n --slurpfile info "$tmp/info.json" --slurpfile results "$tmp/results" --rawfile repos "$tmp/repos" \
-    --arg home "$HOME" "$(items_jq)" >"$tmp/items.json"
+    --slurpfile branches "$tmp/branch_results" --arg home "$HOME" "$(items_jq)" >"$tmp/items.json"
   jq -r --argjson apply "$apply" --argjson keep_branches "$keep_branches" \
-    --arg nrepos "$(grep -c . "$tmp/repos" || true)" "$(report_jq)" "$tmp/items.json"
+    --arg nrepos "$(grep -c . "$tmp/branch_repos" || true)" "$(report_jq)" "$tmp/items.json"
   if [ "$unreadable" -gt 0 ]; then
     echo "Couldn't tell which directories $(plural "$unreadable" pane) are in, so it may list a worktree one is in." >&2
   fi

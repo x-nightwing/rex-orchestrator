@@ -1002,7 +1002,8 @@ rex.action{
   title = "Agent: Cleanup Info (JSON)",
   category = "Orchestrator",
   description = "What rexo cleanup needs: every agent and team with all its worktrees and whether its tab is " ..
-    "open, the directories settings.cleanup_scan names, and the directories open panes are in.",
+    "open, the directories settings.cleanup_scan names, the directories open panes are in, and the " ..
+    "prefixes of agents' and teams' branches.",
   run = function(ctx, args)
     local records, seen = {}, {}
     for _, a in ipairs(M.list()) do
@@ -1014,7 +1015,11 @@ rex.action{
     local scan = {}
     for _, dir in ipairs(settings.cleanup_scan or {}) do table.insert(scan, util.expand(dir)) end
     local dirs, unreadable = pane_dirs()
-    return { agents = records, scan = scan, pane_dirs = dirs, unreadable_panes = unreadable }
+    -- Branches with these prefixes are agents' and teams', which cleanup
+    -- may delete once merged even when no worktree has them any more.
+    local prefixes = { settings.branch_prefix, settings.team.branch_prefix }
+    return { agents = records, scan = scan, pane_dirs = dirs, unreadable_panes = unreadable,
+      branch_prefixes = prefixes }
   end,
 }
 
