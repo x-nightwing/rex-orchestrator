@@ -11,6 +11,11 @@
 # started with (its name, role prompt and allowed tools), which the
 # orchestrator's agent_relaunch_command action rebuilds for its pane.
 #
+# Restarting stops the shells Claude runs in the background (Bash commands
+# run in the background, Monitor tasks), and nothing starts them again. So
+# when there are any, it lists them and exits with status 3 without
+# restarting; --force restarts anyway, listing what it stops.
+#
 # install.sh links this directory to ~/.claude/skills/restart.
 set -eu
 
@@ -51,6 +56,16 @@ if [ "${1:-}" = --watch ]; then
 	exit 0
 fi
 
+force=false
+case ${1:-} in
+--force) force=true ;;
+"") ;;
+*)
+	echo "restart: unknown argument $1 (the only one is --force)" >&2
+	exit 2
+	;;
+esac
+
 pid=${CLAUDE_PID:-}
 sid=${CLAUDE_CODE_SESSION_ID:-}
 block=${REX_BLOCK:-}
@@ -87,6 +102,41 @@ fi
 launch=claude
 if [ "$(printf '%s\n' "$info" | jq -r '.agent')" = true ]; then
 	launch=$(printf '%s\n' "$info" | jq -r '.command')
+fi
+
+# Claude runs each Bash command and Monitor task in a shell of its own, a
+# child of claude that sources a shell snapshot. Those other than the one
+# running this script are in the background, and die with claude.
+self=$$
+while :; do
+	up=$(ps -o ppid= -p "$self" | tr -d ' ')
+	[ "$up" != "$pid" ] || break
+	if [ -z "$up" ] || [ "$up" -le 1 ]; then
+		self=""
+		break
+	fi
+	self=$up
+done
+background=$(ps -ww -axo pid=,ppid=,command= | awk -v claude="$pid" -v self="$self" '
+	$2 == claude && $1 != self && index($0, "shell-snapshots/snapshot-") {
+		# Just the command: what Claude wraps around it goes.
+		cmd = $0
+		sub(/^.* && eval /, "", cmd)
+		sub(/ < \/dev\/null && pwd -P >\| [^ ]*$/, "", cmd)
+		if (cmd ~ /^\047.*\047$/) cmd = substr(cmd, 2, length(cmd) - 2)
+		gsub(/[ \t]+/, " ", cmd)
+		if (length(cmd) > 100) cmd = substr(cmd, 1, 99) "..."
+		print "  pid " $1 ": " cmd
+	}')
+if [ -n "$background" ]; then
+	if [ "$force" != true ]; then
+		echo "restart: didn't restart: this Claude has shells running in the background, and restarting stops them for good:" >&2
+		printf '%s\n' "$background" >&2
+		echo "restart: to restart anyway, run: ~/.claude/skills/restart/restart.sh --force" >&2
+		exit 3
+	fi
+	echo "restarting stops these background shells, and nothing starts them again:"
+	printf '%s\n' "$background"
 fi
 
 transcript=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -n 1 || true)

@@ -330,6 +330,12 @@ into the pane's shell, so you're back in the same conversation on the newest ver
   relaunching without them.
 - Any other Claude comes back as plain `claude --resume`: flags from its original launch aren't
   carried over.
+- Restarting stops the shells Claude has running in the background (a Bash command run in the
+  background, a Monitor task, such as a watch on a pull request), and nothing starts them
+  again. So when there are any, the script doesn't restart: it lists them and exits with
+  status 3, and Claude tells you what they are and asks. Say yes and it runs the script with
+  `--force`, which restarts anyway. Once it's back, the conversation shows what was stopped,
+  and Claude offers to start again any that are still needed.
 - The watcher logs to `$TMPDIR/claude-restart-<session id>.log`.
 
 ## Layout
