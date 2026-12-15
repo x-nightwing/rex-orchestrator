@@ -58,7 +58,9 @@ local function render()
       local color = COLOR[a.state] or "0"
       -- What it's waiting on matters more than the task text, so it goes
       -- first, in the state's color. Truncate first, then color.
-      local tail = fit((a.detail and (a.detail .. " - ") or "") .. a.task, rest)
+      -- Only the task's first line: a line break would split the row.
+      local task = (a.task or ""):match("^[^\n]*")
+      local tail = fit((a.detail and (a.detail .. " - ") or "") .. task, rest)
       if a.detail then
         local n = math.min(#a.detail, #tail)
         tail = ESC .. color .. "m" .. tail:sub(1, n) .. ESC .. "0m" .. tail:sub(n + 1)

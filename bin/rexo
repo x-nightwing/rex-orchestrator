@@ -719,9 +719,23 @@ case $cmd in
     ;;
 
   agents|ls)
-    rex do agent_status |
-      jq -r '.agents[] | [.state + (if .detail then ":" + .detail else "" end), .key, (.repo | split("/") | last), .task] | @tsv' |
-      column -t -s "$(printf '\t')"
+    # One line each, aligned here rather than by column(1), which refuses
+    # long lines. The task shows only its first line, cut to fit the
+    # terminal when there is one.
+    # (tput cols can't see the terminal from inside $(...), so ask stty.)
+    width=0
+    if [ -t 1 ]; then
+      width=$(stty size </dev/tty 2>/dev/null | awk '{ print $2 + 0 }') || width=0
+    fi
+    rex do agent_status | jq -r --argjson width "${width:-0}" '
+      def pad($n): . + ((" " * ($n - length)) // "");
+      def cut($n): if $n > 0 and length > $n then .[0:$n - 1] + "…" else . end;
+      [.agents[] | [.state + (if .detail then ":" + .detail else "" end), .key, (.repo | split("/") | last),
+        ((.task // "") | split("\n")[0])]] as $rows
+      | [range(3) as $i | [$rows[][$i] | length] | max // 0] as $w
+      | $rows[]
+      | "\(.[0] | pad($w[0]))  \(.[1] | pad($w[1]))  \(.[2] | pad($w[2]))  "
+        + (.[3] | cut(if $width > 0 then [$width - ($w | add) - 7, 10] | max else 0 end))'
     ;;
 
   tell)
