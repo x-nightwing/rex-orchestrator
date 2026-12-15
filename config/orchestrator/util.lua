@@ -174,8 +174,8 @@ function M.session_view(session_id)
 end
 
 -- Every window on the server, keyed by window ID, and the same windows
--- keyed by label. Each has `blocks` (block ID -> label) and `labelled`
--- (block label -> block ID).
+-- keyed by label. Each has `blocks` (block ID -> label), `labelled`
+-- (block label -> block ID) and `flavors` (block ID -> flavor).
 function M.windows()
   local out, by_label = {}, {}
   local list, err = rex.call("session.list")
@@ -186,10 +186,11 @@ function M.windows()
       error("can't read session " .. (s.label or s.session_id) .. ": " .. tostring(verr), 0)
     end
     for _, w in ipairs(view.windows or {}) do
-      local blocks, labelled = {}, {}
+      local blocks, labelled, flavors = {}, {}, {}
       for _, layer in ipairs(w.layers or {}) do
         for _, b in ipairs(layer.blocks or {}) do
           blocks[b.block_id] = b.label or ""
+          flavors[b.block_id] = b.flavor or ""
           if b.label and b.label ~= "" then labelled[b.label] = b.block_id end
         end
       end
@@ -200,6 +201,7 @@ function M.windows()
         label = w.label,
         blocks = blocks,
         labelled = labelled,
+        flavors = flavors,
       }
       out[w.window_id] = entry
       if w.label and w.label ~= "" then by_label[w.label] = entry end

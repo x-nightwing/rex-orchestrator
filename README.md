@@ -70,6 +70,8 @@ rexo finish fix-the-flaky-login-redirect-test --keep-worktree
 rexo finish                                        # menu, then asks about the worktree
 rexo resume --list                                 # closed agents and teams that can be reopened
 rexo resume fix-the-flaky-login-redirect-test      # reopen its tab and resume its conversation
+rexo cleanup                                       # worktrees whose work is merged (a dry run)
+rexo cleanup --apply                               # remove them, and their local branches
 ```
 
 When an agent is in another session, `rexo jump` / `rexo ws` can switch the app to it only
@@ -108,7 +110,8 @@ The first agent in a new repo stops at Claude's "trust this folder?" prompt. Ans
 trusts the whole repository, so later worktrees of that repo don't ask again.
 
 `finish` refuses to remove a worktree that has uncommitted changes, and it never deletes the
-branch. Merge or delete branches yourself.
+branch. Merge or delete branches yourself, or let [`rexo cleanup`](#clean-up-merged-worktrees)
+delete the merged ones.
 
 ### Resume a closed agent or team
 
@@ -156,7 +159,62 @@ Agents and teams are tracked in `~/.local/state/rex-orchestrator/agents.json`.
 
 Tune the runner in `config/orchestrator/settings.lua`: worktree location, branch prefix,
 the session agents open in, permission mode (e.g. `acceptEdits`), whether new agents take
-focus, the shell pane, and the preamble text.
+focus, the shell pane, the preamble text, and the directories `rexo cleanup` looks in.
+
+### Clean up merged worktrees
+
+```sh
+rexo cleanup                            # dry run: what would go, and why the rest stays
+rexo cleanup --apply                    # remove them, and delete their merged local branches
+rexo cleanup --apply --keep-branches    # remove them, keep the branches
+rexo cleanup ~/code/api                 # only this repo (or each repo with a .worktrees folder in DIR)
+rexo cleanup --no-fetch                 # don't fetch first: quicker, offline
+```
+
+`rexo cleanup` finds worktrees whose work is merged into origin's default branch. It looks at:
+
+- every agent's and team's worktrees, its own and any it got with `rexo worktree`
+- worktrees made by hand with `git worktree add` under `<repo>.worktrees/`, in the repos agents
+  and teams use, and in each repo with a `<repo>.worktrees` folder directly inside a directory
+  listed in `cleanup_scan` in `config/orchestrator/settings.lua` (`~/Gruntwork/gruntwork-io`)
+
+Given directories, it looks only in those. It never touches a repo's own checkout, or a worktree
+outside `<repo>.worktrees/` that no agent or team has.
+
+Without `--apply` it's a dry run: it lists what it would remove and why it keeps each of the
+others. The only thing it changes is your copy of origin's branches, which it fetches.
+
+A worktree's work counts as merged when either:
+
+- origin is on GitHub, and `gh` finds a pull request from its branch (or the branch it tracks)
+  merged into the default branch, whose head is the worktree's commit or comes after it. That's
+  how a squash merge shows up. Its commits never land in the default branch, so
+  `git branch --merged` misses it.
+- the default branch on origin already contains the worktree's commit. A branch with no commits
+  of its own passes this too.
+
+It keeps, and says why:
+
+- an agent or team whose tab is open, or that has any worktree that doesn't qualify. All of an
+  agent's or team's worktrees go together, or none do.
+- a worktree with uncommitted changes or untracked files. Ignored files (`.terraform/`, build
+  output) don't count, but the dry run lists them, since they go with the worktree.
+- a worktree with commits that aren't merged, such as ones made after its pull request merged
+- a worktree an open Rex pane is in, or a locked one
+- anything it can't check: no origin, a failed fetch, `gh` not logged in. Not being able to
+  tell counts as not merged.
+
+`--apply` checks each one again just before removing it, in case you reopened an agent, committed,
+or opened a pane there in the meantime. An agent or team is finished as `rexo finish` would,
+so it's forgotten and can't be resumed. A worktree made by hand goes with `git worktree remove`,
+which also refuses one that isn't clean. Then it deletes each local branch it found merged, with
+`git branch -D`, because git doesn't count a squash-merged branch as merged. It skips one that
+has moved since the check, and the default branch. `--keep-branches` keeps them all. It never
+pushes or deletes a branch on origin.
+
+It runs in your terminal rather than in the Rex server, because it needs `gh` and your git
+credentials. The server tells it about agents, teams and panes (`agent_cleanup_info`), and
+finishes the agents and teams (`agent_finish`).
 
 ## Teams
 
@@ -276,7 +334,7 @@ config/                     linked to ~/.config/rex
     settings.lua            agent runner settings
     agents.lua              agent_new, agent_status, agent_jump, agent_next, agent_finish,
                             agent_worktree, agent_resume, agent_resumable,
-                            agent_relaunch_command
+                            agent_relaunch_command, agent_cleanup_info
     teams.lua               team_new, team_tell
     workspaces.lua          workspace_open
     util.lua                shared helpers

@@ -870,8 +870,9 @@ rex.action{
   title = "Agent: Finish…",
   category = "Orchestrator",
   keywords = "close remove clean worktree done team",
-  description = "Close an agent's or team's tab and optionally remove its worktree. Its branch is kept.",
-  args = { id = "string?", remove_worktree = "boolean?" },
+  description = "Close an agent's or team's tab and optionally remove its worktree. Its branch is kept. " ..
+    "closed_only refuses an agent or team whose tab is open, rather than closing it.",
+  args = { id = "string?", remove_worktree = "boolean?", closed_only = "boolean?" },
   run = function(ctx, args)
     local agents = M.list()
     local a
@@ -880,6 +881,9 @@ rex.action{
         if a == nil and (x.key == args.id or x.id == args.id or x.slug == args.id) then a = x end
       end
       if a == nil then error("no agent " .. args.id, 0) end
+      if args.closed_only and a.live then
+        error(a.slug .. "'s tab is open, so it was left as it is.", 0)
+      end
     else
       local why
       a, why = pick_agent(ctx, agents, "Finish agent", nil, "finish", true)
@@ -951,6 +955,59 @@ rex.action{
     end
     return { id = a.id, slug = a.slug, team = (a.role ~= nil), branch = a.branch, branches = branches,
       worktree_removed = remove, worktrees = #trees }
+  end,
+}
+
+---------------------------------------------------------------- cleanup
+
+-- The directories open panes are in: each terminal's foreground program's,
+-- and those of the shells it runs under. Also returns how many terminals
+-- couldn't be asked.
+local function pane_dirs()
+  local dirs, seen, unreadable = {}, {}, 0
+  local function add(dir)
+    if dir and dir ~= "" and not seen[dir] then
+      seen[dir] = true
+      table.insert(dirs, dir)
+    end
+  end
+  for _, w in pairs(util.windows()) do
+    for block_id, flavor in pairs(w.flavors) do
+      if flavor:find("^com%.superlogical%.terminal") then
+        local p = rex.block.call(util.TERMINAL, "process", { session_id = w.session_id, block_id = block_id })
+        if p == nil then
+          unreadable = unreadable + 1
+        else
+          add(p.foreground and p.foreground.cwd)
+          for _, parent in ipairs(p.ancestors or {}) do add(parent.cwd) end
+        end
+      end
+    end
+  end
+  return dirs, unreadable
+end
+
+-- rexo cleanup decides what's merged on the CLI side, where gh and your git
+-- credentials are, and removes a tracked agent's or team's worktrees with
+-- agent_finish (closed_only), so its record is forgotten too.
+rex.action{
+  name = "agent_cleanup_info",
+  title = "Agent: Cleanup Info (JSON)",
+  category = "Orchestrator",
+  description = "What rexo cleanup needs: every agent and team with all its worktrees and whether its tab is " ..
+    "open, the directories settings.cleanup_scan names, and the directories open panes are in.",
+  run = function(ctx, args)
+    local records, seen = {}, {}
+    for _, a in ipairs(M.list()) do
+      if not seen[a.id] then
+        seen[a.id] = true
+        table.insert(records, { slug = a.slug, team = (a.role ~= nil), live = a.live, worktrees = worktrees_of(a) })
+      end
+    end
+    local scan = {}
+    for _, dir in ipairs(settings.cleanup_scan or {}) do table.insert(scan, util.expand(dir)) end
+    local dirs, unreadable = pane_dirs()
+    return { agents = records, scan = scan, pane_dirs = dirs, unreadable_panes = unreadable }
   end,
 }
 

@@ -17,6 +17,10 @@
 #                                                            give an agent or team (from its pane, or
 #                                                            --agent) a worktree of the repo at DIR, or
 #                                                            track DIR if it's a worktree already
+#   rexo cleanup [--apply] [--keep-branches] [--no-fetch] [DIR...]
+#                                                            list worktrees whose work is merged into
+#                                                            origin's default branch; --apply removes
+#                                                            them and their local branches
 #   rexo ws [NAME]                                           open a project workspace
 #   rexo dash                                                live agent board
 #   rexo check | reload                                      validate / reload the Rex config
@@ -38,7 +42,7 @@ done
 root=$(cd "$(dirname "$self")/.." && pwd -P)
 
 usage() {
-  sed -n '2,26p' "$self" | sed 's/^# \{0,1\}//'
+  sed -n '2,30p' "$self" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -149,6 +153,522 @@ agent_menu_lines() {
     else
       .agents[] | select(.live) | line(.key; .key)
     end'
+}
+
+############################################################ cleanup
+#
+# rexo cleanup finds worktrees whose work is merged into origin's default
+# branch and, with --apply, removes them. It runs here rather than in the
+# server because it needs gh and your git credentials. The server says which
+# worktrees agents and teams have, whose tabs are open, and which directories
+# panes are in (agent_cleanup_info), and finishes agents and teams
+# (agent_finish), so their records go with their worktrees.
+
+tab=$(printf '\t')
+
+# The main worktree of the repository whose top level is DIR.
+main_repo() {
+  top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 1
+  [ "$top" = "$1" ] || return 1
+  git -C "$1" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p'
+}
+
+# The repositories a directory stands for: the repository it is (or whose
+# <repo>.worktrees folder it is), or else each repository with a
+# <repo>.worktrees folder directly inside it.
+repos_in() {
+  case $1 in
+    *.worktrees) main_repo "${1%.worktrees}" && return 0 ;;
+  esac
+  main_repo "$1" && return 0
+  for wt in "$1"/*.worktrees; do
+    if [ -d "$wt" ]; then main_repo "${wt%.worktrees}" || true; fi
+  done
+}
+
+# A repository's linked worktrees, one per line: repo, path, HEAD, branch
+# (or - when detached), flags (locked, prunable, or -).
+list_worktrees() {
+  git -C "$1" worktree list --porcelain 2>/dev/null | REPO=$1 awk -v OFS='\t' '
+    function flush() {
+      if (n > 1) print ENVIRON["REPO"], wt, (head == "" ? "-" : head), (branch == "" ? "-" : branch), (flags == "" ? "-" : flags)
+    }
+    /^worktree / { flush(); n++; wt = substr($0, 10); head = ""; branch = ""; flags = "" }
+    /^HEAD / { head = $2 }
+    /^branch / { branch = substr($0, 8); sub("^refs/heads/", "", branch) }
+    /^locked/ { flags = flags "locked," }
+    /^prunable/ { flags = flags "prunable," }
+    END { flush() }'
+}
+
+# Progress on the terminal while fetching and asking GitHub. With no
+# argument, clears it.
+progress() {
+  [ -t 2 ] || return 0
+  printf '\r\033[K%s' "${1:-}" >&2
+}
+
+plural() {
+  if [ "$1" = 1 ]; then printf '%s %s\n' "$1" "$2"; else printf '%s %ss\n' "$1" "$2"; fi
+}
+
+# Whether an open pane is in DIR, or below it.
+busy() {
+  printf '%s\n' "$pane_dirs" |
+    D=$1 awk '$0 == ENVIRON["D"] || index($0, ENVIRON["D"] "/") == 1 { found = 1 } END { exit !found }'
+}
+
+# What checking a repository's worktrees needs: origin's default branch
+# (fetching first, unless --no-fetch) and, when origin is on GitHub, its
+# owner/name. Sets r_repo, r_default, r_gh, r_problem (why none of its
+# worktrees can be checked) and r_stale (why origin may be out of date).
+repo_setup() {
+  r_repo=$1 r_default="" r_gh="" r_problem="" r_stale=""
+  if [ ! -d "$1" ]; then
+    r_problem="the repository $1 is gone"
+    return 0
+  fi
+  if ! url=$(git -C "$1" remote get-url origin 2>/dev/null); then
+    r_problem="the repository has no origin remote"
+    return 0
+  fi
+  if [ "$fetch" = true ]; then
+    progress "fetching $(basename "$1")..."
+    git -C "$1" fetch --quiet --no-write-fetch-head origin </dev/null >/dev/null 2>&1 ||
+      r_stale="git fetch failed, so origin may be out of date"
+    # origin/HEAD here can be out of date, so ask origin.
+    r_default=$(git -C "$1" ls-remote --symref origin HEAD </dev/null 2>/dev/null |
+      awk '$1 == "ref:" && $3 == "HEAD" { sub("^refs/heads/", "", $2); print $2; exit }') || r_default=""
+    progress
+  fi
+  if [ -z "$r_default" ]; then
+    r_default=$(git -C "$1" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) || r_default=""
+    r_default=${r_default#origin/}
+  fi
+  if [ -z "$r_default" ]; then
+    r_problem="can't tell origin's default branch"
+    return 0
+  fi
+  if ! git -C "$1" rev-parse --verify --quiet "refs/remotes/origin/$r_default" >/dev/null; then
+    r_problem="there's no origin/$r_default here (git fetch origin gets it)"
+    return 0
+  fi
+  r_gh=$(printf '%s\n' "$url" |
+    sed -n -E 's#^([a-z+]+://)?([^@/]+@)?github\.com[:/]+([^/]+/[^/]+)/*$#\3#p' | sed 's#\.git$##')
+}
+
+# Keep the most telling thing the pull requests said: an open one beats
+# commits missing from a merged one, which beats a merge into another
+# branch, which beats a closed one.
+note_pr() {
+  [ "$1" -gt "$pr_rank" ] || return 0
+  pr_rank=$1 pr_note=$2
+}
+
+# Whether pull request N's head commit OID contains commit HEAD: returns 1
+# if it doesn't, and 2 if OID isn't here to tell. Fetches the pull request's
+# head when OID isn't here, unless --no-fetch.
+pr_contains() {
+  if ! git -C "$1" cat-file -e "$3^{commit}" 2>/dev/null; then
+    [ "$fetch" = true ] || return 2
+    git -C "$1" fetch --quiet --no-write-fetch-head origin "refs/pull/$2/head" </dev/null >/dev/null 2>&1 ||
+      return 2
+  fi
+  git -C "$1" merge-base --is-ancestor "$4" "$3" 2>/dev/null
+}
+
+# Whether commit HEAD of BRANCH (empty when detached) in REPO is merged into
+# origin's default branch. Either a pull request into it was merged and its
+# head holds HEAD, which is how a squash merge shows, or the default branch
+# contains HEAD. Anything that can't be checked counts as not merged. Sets
+# m_ok (true or false) and m_why.
+merged_check() {
+  mc_repo=$1 mc_head=$2 mc_branch=$3
+  m_ok=false m_why="" pr_note="" pr_rank=0 gh_note=""
+  [ "$r_repo" = "$mc_repo" ] || repo_setup "$mc_repo"
+  if [ -n "$r_problem" ]; then
+    m_why="can't check: $r_problem"
+    return 0
+  fi
+  if [ -n "$r_gh" ] && [ -n "$mc_branch" ]; then
+    # The branch on GitHub: its own name, and its upstream's if that differs.
+    # Read from the config, which keeps it after GitHub deletes the branch.
+    names=$mc_branch
+    if [ "$(git -C "$mc_repo" config --get "branch.$mc_branch.remote" 2>/dev/null)" = origin ]; then
+      up=$(git -C "$mc_repo" config --get "branch.$mc_branch.merge" 2>/dev/null) || up=""
+      case $up in
+        refs/heads/?*) [ "${up#refs/heads/}" = "$mc_branch" ] || names="$names ${up#refs/heads/}" ;;
+      esac
+    fi
+    for name in $names; do
+      if ! command -v gh >/dev/null 2>&1; then
+        gh_note="gh isn't installed, so pull requests weren't checked"
+        break
+      fi
+      progress "asking GitHub about $name..."
+      if ! prs=$(gh pr list -R "$r_gh" --head "$name" --state all --limit 50 \
+          --json number,state,headRefOid,baseRefName \
+          --jq '.[] | [.number, .state, .headRefOid, .baseRefName] | @tsv' </dev/null 2>"$tmp/gh.err"); then
+        progress
+        gh_note="couldn't ask GitHub: $(head -n 1 "$tmp/gh.err")"
+        break
+      fi
+      progress
+      while IFS=$tab read -r n st oid base; do
+        [ -n "$n" ] || continue
+        case $st in
+          MERGED)
+            if [ "$base" != "$r_default" ]; then
+              note_pr 2 "PR #$n was merged into $base, not $r_default"
+            elif [ "$oid" = "$mc_head" ] || pr_contains "$mc_repo" "$n" "$oid" "$mc_head"; then
+              m_ok=true m_why="PR #$n merged into $r_default"
+              return 0
+            elif [ $? = 2 ]; then
+              if [ "$fetch" = true ]; then
+                note_pr 3 "couldn't fetch merged PR #$n's head to compare with"
+              else
+                note_pr 3 "merged PR #$n's head isn't here to compare with (--no-fetch)"
+              fi
+            else
+              note_pr 3 "it has commits that merged PR #$n didn't"
+            fi
+            ;;
+          OPEN) note_pr 4 "PR #$n is open" ;;
+          *) note_pr 1 "PR #$n was closed without merging" ;;
+        esac
+      done <<EOF
+$prs
+EOF
+    done
+  fi
+  if git -C "$mc_repo" merge-base --is-ancestor "$mc_head" "refs/remotes/origin/$r_default" 2>/dev/null; then
+    m_ok=true m_why="already in origin/$r_default"
+    return 0
+  fi
+  ahead=$(git -C "$mc_repo" rev-list --count "refs/remotes/origin/$r_default..$mc_head" 2>/dev/null) || ahead="?"
+  m_why="$(plural "$ahead" commit) not in origin/$r_default"
+  if [ -n "$pr_note" ]; then
+    m_why="$pr_note; $m_why"
+  elif [ -n "$r_gh" ] && [ -n "$mc_branch" ] && [ -z "$gh_note" ]; then
+    m_why="$m_why, and no pull request"
+  fi
+  [ -z "$gh_note" ] || m_why="$m_why ($gh_note)"
+  [ -z "$r_stale" ] || m_why="$m_why ($r_stale)"
+}
+
+# Decide whether one worktree can go, and add the verdict to $tmp/results
+# as a line of JSON. Takes a line of $tmp/candidates: repo, path, HEAD,
+# branch, flags and the agent or team it belongs to, each - when empty.
+# flags has "missing" for a tracked worktree git doesn't list.
+check_worktree() {
+  cw_repo=$1 cw_path=$2 cw_head=$3 cw_branch=$4 cw_flags=$5 cw_slug=$6
+  [ "$cw_head" != - ] || cw_head=""
+  [ "$cw_branch" != - ] || cw_branch=""
+  [ "$cw_slug" != - ] || cw_slug=""
+  ok=false merged=false why="" ignored=""
+  if [ ! -d "$cw_path" ]; then
+    if [ -z "$cw_slug" ]; then
+      why="its directory is missing (git worktree prune forgets it)"
+    else
+      # Nothing left to lose but the branch, which is deleted only if merged.
+      ok=true why="already gone"
+      if [ -n "$cw_branch" ] &&
+          cw_head=$(git -C "$cw_repo" rev-parse --verify --quiet "refs/heads/$cw_branch" 2>/dev/null); then
+        merged_check "$cw_repo" "$cw_head" "$cw_branch"
+        if [ "$m_ok" = true ]; then
+          merged=true why="already gone, and $m_why"
+        else
+          why="already gone; keeps branch $cw_branch: $m_why"
+        fi
+      fi
+    fi
+  else
+    case $cw_flags in
+      *missing*) why="git doesn't list it as a worktree of $(basename "$cw_repo")" ;;
+      *locked*) why="it's locked (git worktree unlock)" ;;
+      *)
+        if busy "$cw_path"; then
+          why="an open pane is in it"
+        elif ! st=$(git -C "$cw_path" status --porcelain --ignored 2>/dev/null); then
+          why="can't read its git status"
+        else
+          changed=$(printf '%s\n' "$st" | grep -c -v -e '^??' -e '^!!' -e '^$') || true
+          untracked=$(printf '%s\n' "$st" | grep -c '^??') || true
+          if [ "$changed" -gt 0 ] || [ "$untracked" -gt 0 ]; then
+            [ "$changed" -eq 0 ] || why="uncommitted changes ($(plural "$changed" file))"
+            if [ "$untracked" -gt 0 ]; then
+              [ -z "$why" ] || why="$why and "
+              why="${why}untracked files ($untracked)"
+            fi
+          else
+            merged_check "$cw_repo" "$cw_head" "$cw_branch"
+            ok=$m_ok merged=$m_ok why=$m_why
+            # Removing the worktree deletes these too, so they're listed.
+            ignored=$(printf '%s\n' "$st" | sed -n 's/^!! //p')
+          fi
+        fi
+        ;;
+    esac
+  fi
+  # Never delete the default branch, even if a worktree has it checked out.
+  if [ -z "$cw_branch" ] || [ "$cw_branch" = "$r_default" ]; then merged=false; fi
+  jq -nc --arg repo "$cw_repo" --arg path "$cw_path" --arg head "$cw_head" --arg branch "$cw_branch" \
+    --arg slug "$cw_slug" --argjson ok "$ok" --argjson merged "$merged" --arg why "$why" --arg ignored "$ignored" \
+    '{repo: $repo, path: $path, head: $head, branch: $branch, slug: $slug, ok: $ok, merged: $merged, why: $why,
+      ignored: ($ignored | split("\n") | map(select(. != "")))}' >>"$tmp/results"
+}
+
+# Remove one item of the plan: an untracked worktree, or an agent or team
+# (through agent_finish, which removes all its worktrees and forgets it).
+# Checks first that nothing changed since it was checked, then deletes the
+# local branches that were found merged, unless --keep-branches.
+remove_item() {
+  ri_label=$(printf '%s\n' "$1" | jq -r .label)
+  ri_slug=$(printf '%s\n' "$1" | jq -r '.slug // ""')
+  printf '%s\n' "$1" | jq -r '.worktrees[] | [.repo, .path, .name, .head, .branch, .merged]
+    | map(if . == "" then "-" else tostring end) | @tsv' >"$tmp/item"
+  if [ -n "$ri_slug" ] &&
+      jq -e --arg s "$ri_slug" '.agents[]? | select(.slug == $s and .live)' "$tmp/info.json" >/dev/null; then
+    echo "skipped $ri_label: its tab has been opened"
+    return 0
+  fi
+  while IFS=$tab read -r repo wpath name head branch merged <&4; do
+    [ -d "$wpath" ] || continue
+    # An agent or team names the worktree; a lone worktree is the label.
+    it=$name
+    [ -n "$ri_slug" ] || it=it
+    if busy "$wpath"; then
+      echo "skipped $ri_label: an open pane is in $it now"
+      return 0
+    fi
+    now=$(git -C "$wpath" rev-parse HEAD 2>/dev/null) || now=""
+    if [ "$now" != "$head" ]; then
+      echo "skipped $ri_label: $it has new commits"
+      return 0
+    fi
+    if ! st=$(git -C "$wpath" status --porcelain 2>/dev/null) || [ -n "$st" ]; then
+      echo "skipped $ri_label: $it has uncommitted changes or untracked files now"
+      return 0
+    fi
+  done 4<"$tmp/item"
+
+  if [ -z "$ri_slug" ]; then
+    IFS=$tab read -r repo wpath name head branch merged <"$tmp/item"
+    # Without --force, git refuses too if the worktree isn't clean.
+    if ! out=$(git -C "$repo" worktree remove "$wpath" 2>&1); then
+      echo "couldn't remove $ri_label: $out"
+      return 1
+    fi
+    echo "removed $ri_label"
+  else
+    there=0 all=0
+    while IFS=$tab read -r repo wpath name head branch merged <&4; do
+      all=$((all + 1))
+      [ ! -d "$wpath" ] || there=$((there + 1))
+    done 4<"$tmp/item"
+    args=$(jq -n --arg id "$ri_slug" '{id: $id, remove_worktree: true, closed_only: true}')
+    # Removing a big worktree can take longer than rex's 10s default.
+    if ! out=$(rex --timeout 10m do agent_finish --args "$args" 2>&1); then
+      echo "couldn't finish $ri_label: $out"
+      return 1
+    fi
+    case $there in
+      0)
+        if [ "$all" = 1 ]; then echo "finished $ri_label (its worktree was already gone)"
+        else echo "finished $ri_label (its worktrees were already gone)"; fi
+        ;;
+      1) echo "finished $ri_label, removing its worktree" ;;
+      *) echo "finished $ri_label, removing its $there worktrees" ;;
+    esac
+  fi
+
+  [ "$keep_branches" = false ] || return 0
+  while IFS=$tab read -r repo wpath name head branch merged <&4; do
+    [ "$merged" = true ] && [ "$branch" != - ] || continue
+    tip=$(git -C "$repo" rev-parse --verify --quiet "refs/heads/$branch" 2>/dev/null) || continue
+    if [ "$tip" != "$head" ]; then
+      echo "  kept branch $branch: it has new commits"
+    elif out=$(git -C "$repo" branch -D "$branch" 2>&1); then
+      echo "  deleted branch $branch in $(basename "$repo") (was $(printf '%.10s' "$head"))"
+    else
+      echo "  couldn't delete branch $branch: $out"
+    fi
+  done 4<"$tmp/item"
+}
+
+# Each agent and team that has a worktree in the repositories being cleaned
+# up, then each untracked worktree, with whether it can go.
+items_jq() {
+  cat <<'JQ'
+def arr: if type == "array" then . else [] end;
+def shown:
+  .repo as $r | .path as $p
+  | if ($p | startswith($r + ".worktrees/")) then
+      ($r | split("/") | last) + ".worktrees/" + ($p | ltrimstr($r + ".worktrees/"))
+    elif ($p | startswith($home + "/")) then "~" + ($p | ltrimstr($home))
+    else $p end;
+($repos | split("\n") | map(select(. != ""))) as $scope
+| (reduce ($results[] | . + {name: shown}) as $w ({}; .[$w.path] = $w)) as $by
+| [ $info[0].agents | arr | .[]
+    | . as $r
+    | (.worktrees | arr) as $wts
+    | [$wts[] | .repo as $p | $scope | any(. == $p)] as $in
+    | select($in | any)
+    | {kind: (if .team then "team" else "agent" end), slug, label: "\(if .team then "team" else "agent" end) \(.slug)",
+       worktrees: [$wts[] | $by[.worktree] // ({repo, path: .worktree, branch: (.branch // ""), head: "",
+                   ok: false, merged: false, why: "", ignored: []} | . + {name: shown})]}
+    | if $r.live then .ok = false | .why = "its tab is open" | .worktrees = []
+      elif ($in | all | not) then
+        .ok = false | .why = "it also has worktrees in repositories outside this run" | .worktrees = []
+      else
+        ([.worktrees[] | select(.ok | not)] | length) as $bad
+        | .ok = ($bad == 0)
+        | .why = (if $bad == 0 or (.worktrees | length) == 1 then ""
+                  else "\($bad) of its \(.worktrees | length) worktrees can't go" end)
+      end
+  ]
+  + [ $results[] | select(.slug == "") | . + {name: shown}
+      | {kind: "worktree", label: .name, ok, worktrees: [.]} ]
+JQ
+}
+
+# The report: what would go (or is going) and what stays, and why.
+report_jq() {
+  cat <<'JQ'
+def wt($in):
+  "\($in)\(.name)  (\(if .branch != "" then .branch else "detached" end))\n\($in)    \(.why)"
+  + (if .ok and (.ignored | length) > 0 then
+      "\n\($in)    also deletes ignored files: \(.ignored[0:4] | join(", "))"
+      + (if (.ignored | length) > 4 then ", and \((.ignored | length) - 4) more" else "" end)
+    else "" end);
+def item:
+  if .kind == "worktree" then .worktrees[0] | wt("  ")
+  else "  \(.label)" + (if (.why // "") != "" then ": \(.why)" elif .ok then " (rexo finish)" else "" end)
+    + ([.worktrees[] | "\n" + wt("    ")] | join(""))
+  end;
+map(select(.ok)) as $go
+| map(select(.ok | not)) as $keep
+| ([$go[].worktrees[]] | length) as $n
+| ([$go[].worktrees[] | select(.merged)] | length) as $nb
+| [ (if ($go | length) > 0 then
+      "\(if $apply then "Removing" else "Would remove" end):\n" + ($go | map(item) | join("\n"))
+    else empty end),
+    (if ($keep | length) > 0 then "Keeping:\n" + ($keep | map(item) | join("\n")) else empty end),
+    (if length == 0 then
+      "No worktrees to clean up in \($nrepos) \(if $nrepos == "1" then "repository" else "repositories" end)."
+    elif ($go | length) == 0 then "Nothing to remove."
+    elif $apply then empty
+    else "Dry run, so nothing was changed. With --apply, rexo cleanup removes \($n) worktree"
+      + (if $n == 1 then "" else "s" end)
+      + (if $nb > 0 and ($keep_branches | not) then
+          " and deletes \(if $nb == 1 then "its merged local branch" else "their \($nb) merged local branches" end)"
+        else "" end)
+      + "."
+    end) ]
+| join("\n\n")
+JQ
+}
+
+cleanup() {
+  apply=false keep_branches=false fetch=true
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/rexo-cleanup.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  trap 'rm -rf "$tmp"; exit 130' INT TERM
+  : >"$tmp/dirs"
+  for a in "$@"; do
+    case $a in
+      --apply) apply=true ;;
+      --keep-branches) keep_branches=true ;;
+      --no-fetch) fetch=false ;;
+      -*) die "cleanup: unknown option $a" ;;
+      *)
+        d=$(cd "$a" 2>/dev/null && pwd -P) || die "cleanup: no such directory: $a"
+        printf '%s\n' "$d" >>"$tmp/dirs"
+        ;;
+    esac
+  done
+  # Fail rather than ask for a password partway through.
+  GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1
+  export GIT_TERMINAL_PROMPT GH_PROMPT_DISABLED
+
+  rex do agent_cleanup_info >"$tmp/info.json" || die "cleanup: couldn't get the agents and panes from Rex"
+  pane_dirs=$(jq -r '.pane_dirs[]?' "$tmp/info.json")
+  unreadable=$(jq -r '.unreadable_panes // 0' "$tmp/info.json")
+
+  # The repositories to look in.
+  : >"$tmp/repos"
+  if [ -s "$tmp/dirs" ]; then
+    while IFS= read -r d; do
+      found=$(repos_in "$d")
+      [ -n "$found" ] || die "cleanup: $d isn't a repository, and has no <repo>.worktrees folders in it"
+      printf '%s\n' "$found" >>"$tmp/repos"
+    done <"$tmp/dirs"
+  else
+    jq -r '.agents[]?.worktrees[]?.repo' "$tmp/info.json" >>"$tmp/repos"
+    jq -r '.scan[]?' "$tmp/info.json" | while IFS= read -r d; do
+      if real=$(cd "$d" 2>/dev/null && pwd -P); then
+        repos_in "$real"
+      else
+        echo "rexo: cleanup: $d (cleanup_scan in settings.lua) doesn't exist" >&2
+      fi
+    done >>"$tmp/repos"
+  fi
+  sort -u -o "$tmp/repos" "$tmp/repos"
+
+  # Every linked worktree of those repositories.
+  : >"$tmp/listing"
+  while IFS= read -r repo; do
+    [ -n "$repo" ] && list_worktrees "$repo" >>"$tmp/listing"
+  done <"$tmp/repos"
+
+  # Each tracked worktree, with what's to be done about its agent or team:
+  # check (closed, and all its worktrees are in these repositories), open,
+  # outside (some aren't), or ignore (none are).
+  jq -r --rawfile repos "$tmp/repos" '
+    ($repos | split("\n") | map(select(. != ""))) as $scope
+    | .agents[]? | . as $r
+    | [.worktrees[]? | .repo as $p | $scope | any(. == $p)] as $in
+    | (if ($in | any | not) then "ignore" elif $r.live then "open" elif ($in | all) then "check" else "outside" end) as $st
+    | .worktrees[]?
+    | [.worktree, .repo, (if (.branch // "") == "" then "-" else .branch end), $r.slug, $st] | @tsv' \
+    "$tmp/info.json" >"$tmp/tracked"
+
+  # The worktrees to check: those of the agents and teams to check (with any
+  # git no longer lists marked missing), and the untracked ones under
+  # <repo>.worktrees. Sorted by repository, so each is fetched once.
+  awk -F '\t' -v OFS='\t' '
+    FILENAME == ARGV[1] { st[$1] = $5; repo[$1] = $2; branch[$1] = $3; slug[$1] = $4; next }
+    ($2 in st) { if (st[$2] == "check") { print $1, $2, $3, $4, $5, slug[$2]; seen[$2] = 1 } next }
+    index($2, $1 ".worktrees/") == 1 { print $1, $2, $3, $4, $5, "-" }
+    END { for (p in st) if (st[p] == "check" && !(p in seen)) print repo[p], p, "-", branch[p], "missing", slug[p] }
+  ' "$tmp/tracked" "$tmp/listing" | sort -t "$tab" -k1,1 -k2,2 >"$tmp/candidates"
+
+  : >"$tmp/results"
+  r_repo="" r_default=""
+  while IFS=$tab read -r repo wpath head branch flags slug <&3; do
+    check_worktree "$repo" "$wpath" "$head" "$branch" "$flags" "$slug"
+  done 3<"$tmp/candidates"
+  progress
+
+  jq -n --slurpfile info "$tmp/info.json" --slurpfile results "$tmp/results" --rawfile repos "$tmp/repos" \
+    --arg home "$HOME" "$(items_jq)" >"$tmp/items.json"
+  jq -r --argjson apply "$apply" --argjson keep_branches "$keep_branches" \
+    --arg nrepos "$(grep -c . "$tmp/repos" || true)" "$(report_jq)" "$tmp/items.json"
+  if [ "$unreadable" -gt 0 ]; then
+    echo "Couldn't tell which directories $(plural "$unreadable" pane) are in, so it may list a worktree one is in." >&2
+  fi
+  [ "$apply" = true ] || return 0
+
+  # The checks took a while: look at the tabs and panes again.
+  rex do agent_cleanup_info >"$tmp/info.json" || die "cleanup: couldn't get the agents and panes from Rex"
+  pane_dirs=$(jq -r '.pane_dirs[]?' "$tmp/info.json")
+  jq -c '.[] | select(.ok)' "$tmp/items.json" >"$tmp/plan"
+  [ ! -s "$tmp/plan" ] || echo
+  failed=0
+  while IFS= read -r item <&3; do
+    remove_item "$item" || failed=1
+  done 3<"$tmp/plan"
+  [ "$failed" = 0 ]
 }
 
 cmd=${1:-}
@@ -334,6 +854,8 @@ case $cmd in
       else "made \(.worktree) for \(.agent), on branch \(.branch) from \(.base)" end
       + "\nrexo finish \(.agent) removes it, keeping the branch."'
     ;;
+
+  cleanup) cleanup "$@" ;;
 
   ws|workspace)
     name=${1:-}

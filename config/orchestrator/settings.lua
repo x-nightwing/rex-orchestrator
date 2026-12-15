@@ -11,6 +11,12 @@ return {
   -- Each agent gets its own branch: branch_prefix .. slug.
   branch_prefix = "agent/",
 
+  -- `rexo cleanup` removes worktrees whose work is merged. It looks in the
+  -- repositories agents and teams work in, and in each repository that has
+  -- a <repo>.worktrees folder directly inside one of these directories, for
+  -- worktrees made by hand. `rexo cleanup DIR` looks in DIR instead.
+  cleanup_scan = { "~/Gruntwork/gruntwork-io" },
+
   -- Agent tabs are labelled window_prefix .. slug. agent_jump and the
   -- dashboard find agents through the state file, not this label.
   window_prefix = "agent:",
