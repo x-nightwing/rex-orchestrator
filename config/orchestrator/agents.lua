@@ -23,6 +23,10 @@ local M = {}
 
 local STATE_FILE = util.home() .. "/.local/state/rex-orchestrator/agents.json"
 
+-- A team's roles, in layout order: top left, top right, bottom left,
+-- bottom right.
+M.ROLES = { "master", "implementer", "tester", "reviewer" }
+
 -- Lower sorts first: what needs you most.
 local PRIORITY = {
   blocked = 1, error = 2, done = 3, idle = 4,
@@ -107,7 +111,8 @@ local function member_state(record, w, block)
   if w.blocks[block] == nil then return "exited" end
   if util.at_shell(w.session_id, block) then
     -- Claude isn't running: still starting up, or it has exited.
-    local young = record.created_ts and (os.time() - record.created_ts) < 20
+    local since = record.started_ts or record.created_ts
+    local young = since and (os.time() - since) < 20
     return young and "starting" or "exited"
   end
   return terminal_state(w.session_id, block)
@@ -397,6 +402,35 @@ function M.claude_command_line(opts)
   return command_line(launch, file, opts.task)
 end
 
+-- A solo agent's tab: Claude, typing `line`, on the left, and a shell in the
+-- same worktree on the right unless settings.shell_pane is false.
+function M.solo_layout(dir, line)
+  local agent = rex.layout.block{
+    flavor = util.SHELL,
+    label = "agent",
+    options = { cwd = dir, initial_input = line .. "\r" },
+  }
+  if not settings.shell_pane then return agent end
+  return rex.layout.horizontal(settings.shell_pane.ratio or 0.68, agent,
+    rex.layout.block{ flavor = util.SHELL, label = "shell", options = { cwd = dir } })
+end
+
+-- A team's tab: one pane per role, labelled with it, typing line(role).
+-- The window's block_ids come back in M.ROLES order.
+function M.team_layout(dir, line)
+  local panes = {}
+  for _, role in ipairs(M.ROLES) do
+    panes[role] = rex.layout.block{
+      flavor = util.SHELL,
+      label = role,
+      options = { cwd = dir, initial_input = line(role) .. "\r" },
+    }
+  end
+  return rex.layout.vertical(0.5,
+    rex.layout.horizontal(0.5, panes.master, panes.implementer),
+    rex.layout.horizontal(0.5, panes.tester, panes.reviewer))
+end
+
 -- The command that starts Claude again in an agent's or team member's pane
 -- (an entry from M.list), with the flags it was first started with but
 -- without the task. It reuses the prompt file as written at the start, so
@@ -425,24 +459,12 @@ rex.action{
     local name, branch, dir, base = M.add_worktree(repo, task, args.base, settings.branch_prefix)
 
     local vars = { worktree = dir, branch = branch, base = base, repo = repo }
-    local agent = rex.layout.block{
-      flavor = util.SHELL,
-      label = "agent",
-      options = {
-        cwd = dir,
-        initial_input = M.claude_command_line{
-          dir = dir,
-          slug = name,
-          prompt = settings.preamble and M.fill(settings.preamble, vars),
-          task = task,
-        } .. "\r",
-      },
-    }
-    local layout = agent
-    if settings.shell_pane then
-      layout = rex.layout.horizontal(settings.shell_pane.ratio or 0.68, agent,
-        rex.layout.block{ flavor = util.SHELL, label = "shell", options = { cwd = dir } })
-    end
+    local layout = M.solo_layout(dir, M.claude_command_line{
+      dir = dir,
+      slug = name,
+      prompt = settings.preamble and M.fill(settings.preamble, vars),
+      task = task,
+    })
 
     local focus = settings.focus_new_agent
     if args.focus ~= nil then focus = args.focus end
@@ -667,6 +689,177 @@ rex.action{
     end
     if not tree.adopted then M.remove_worktree(tree.repo, tree.worktree, tree.branch) end
     error(owner.slug .. " was finished while its worktree was being made, so nothing was added.", 0)
+  end,
+}
+
+---------------------------------------------------------------- resume
+
+-- Where Claude Code keeps the conversations started in a directory:
+-- ~/.claude/projects/<the path, each character that isn't a letter or digit
+-- made "-">/<session id>.jsonl.
+local function conversations_dir(dir)
+  local base = os.getenv("CLAUDE_CONFIG_DIR") or (util.home() .. "/.claude")
+  return base .. "/projects/" .. (dir:gsub("[^%w]", "-"))
+end
+
+local function is_command(text)
+  return text:find("^%s*<command%-") ~= nil or text:find("^%s*<local%-command%-") ~= nil
+end
+
+-- Whether a conversation (a .jsonl file's text) has a prompt that someone
+-- typed or sent with rexo tell, rather than only commands such as /clear
+-- and /restart, which leave a conversation of their own.
+local function has_prompt(text)
+  for line in text:gmatch("[^\n]+") do
+    if line:find('"type":"user"', 1, true) and not line:find('"isMeta":true', 1, true) then
+      local d = rex.json.decode(line)
+      local content = d and d.type == "user" and d.message and d.message.content
+      if type(content) == "string" then
+        if not is_command(content) then return true end
+      elseif type(content) == "table" then
+        for _, part in ipairs(content) do
+          if part.type == "text" and type(part.text) == "string" and not is_command(part.text) then return true end
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- For each Claude session name (--name, so slug or role@slug), the session
+-- ID of the most recently written conversation in dir with that name and a
+-- prompt.
+local function latest_conversations(dir)
+  local cdir = conversations_dir(dir)
+  local found = {}
+  local listing = util.try({ "ls", "-t", cdir })
+  if listing == nil then return found end
+  for file in listing:gmatch("[^\n]+") do
+    local id = file:match("^(.+)%.jsonl$")
+    local f = id and io.open(cdir .. "/" .. file, "r")
+    if f then
+      local text = f:read("*a")
+      f:close()
+      local name
+      for title in text:gmatch('"customTitle":"(.-)"') do name = title end
+      if name and found[name] == nil and has_prompt(text) then found[name] = id end
+    end
+  end
+  return found
+end
+
+-- Every agent and team whose tab is closed, once each, newest first.
+local function closed_ones()
+  local seen, out = {}, {}
+  for _, a in ipairs(M.list()) do
+    if not a.live and not seen[a.id] then
+      seen[a.id] = true
+      table.insert(out, a)
+    end
+  end
+  return out
+end
+
+rex.action{
+  name = "agent_resumable",
+  title = "Agent: Resumable (JSON)",
+  category = "Orchestrator",
+  description = "Agents and teams whose tab is closed, newest first: what agent_resume reopens. resumable is " ..
+    "false when the worktree is gone.",
+  run = function(ctx, args)
+    local out = {}
+    for _, a in ipairs(closed_ones()) do
+      table.insert(out, {
+        slug = a.slug,
+        team = (a.role ~= nil),
+        repo = a.repo,
+        worktree = a.worktree,
+        branch = a.branch,
+        created_at = a.created_at,
+        title = util.trim((a.task or ""):match("^[^\n]*")),
+        extra_worktrees = #(a.extra_worktrees or {}),
+        resumable = util.exists(a.worktree),
+      })
+    end
+    return { agents = out }
+  end,
+}
+
+rex.action{
+  name = "agent_resume",
+  title = "Agent: Resume…",
+  category = "Orchestrator",
+  keywords = "reopen relaunch restore closed team continue conversation",
+  description = "Reopen a closed agent's or team's tab in its worktree, and resume each member's latest Claude " ..
+    "conversation. A member with none starts fresh. dry_run says which conversations, and opens nothing.",
+  args = { id = "string?", focus = "boolean?", dry_run = "boolean?" },
+  run = function(ctx, args)
+    local a
+    if args.id then
+      for _, x in ipairs(M.list()) do
+        if a == nil and (x.slug == args.id or x.key == args.id or x.id == args.id) then a = x end
+      end
+      if a == nil then error("there's no agent or team " .. args.id .. ".", 0) end
+      if a.live then error(a.slug .. " is open already. Go to it with rexo jump.", 0) end
+    else
+      local why
+      a, why = pick_agent(ctx, M.list(), "Resume which agent or team?", function(x) return not x.live end,
+        "resume", true)
+      if a == nil then
+        if why == "none" then error("Nothing to resume: every agent and team is open or finished.", 0) end
+        return
+      end
+    end
+    if not util.exists(a.worktree) then
+      error(a.slug .. "'s worktree " .. a.worktree .. " is gone, so it can't be resumed. " ..
+        "rexo finish " .. a.slug .. " forgets it.", 0)
+    end
+
+    -- Each member's command is the one /restart would use, plus --resume.
+    local team = (a.role ~= nil)
+    local found = latest_conversations(a.worktree)
+    local members = {}
+    local function line(role)
+      local cmd = M.relaunch_line({ slug = a.slug, role = role, worktree = a.worktree })
+      local session = found[launch_opts(a.slug, role).name]
+      table.insert(members, { role = role, session = session, resumed = (session ~= nil) })
+      if session then cmd = cmd .. " --resume " .. util.shell_quote(session) end
+      return cmd
+    end
+    local layout, prefix, focus
+    if team then
+      layout, prefix, focus = M.team_layout(a.worktree, line), settings.team.window_prefix, settings.team.focus
+    else
+      layout, prefix, focus = M.solo_layout(a.worktree, line(nil)), settings.window_prefix, settings.focus_new_agent
+    end
+    if args.focus ~= nil then focus = args.focus end
+    if args.dry_run then
+      return { slug = a.slug, team = team, members = members, dry_run = true }
+    end
+
+    local session_id, w, err = M.open_tab(ctx, prefix .. a.slug, layout, focus)
+    if w == nil then error(err, 0) end
+
+    -- Point the record at the new tab and panes.
+    local records = load_agents()
+    for _, r in ipairs(records) do
+      if r.id == a.id then
+        r.id, r.session_id, r.started_ts = w.window_id, session_id, os.time()
+        if team then
+          r.members = {}
+          for i, role in ipairs(M.ROLES) do
+            table.insert(r.members, { role = role, block = w.block_ids[i] })
+          end
+        else
+          r.agent_block, r.shell_block = w.block_ids[1], w.block_ids[2]
+        end
+      end
+    end
+    save_agents(records)
+
+    if focus then util.show(ctx, session_id, w.window_id, w.block_ids[1]) end
+    return { id = w.window_id, slug = a.slug, team = team, session_id = session_id, members = members,
+      other_session = focus and session_id ~= ctx.session_id }
   end,
 }
 

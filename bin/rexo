@@ -9,6 +9,10 @@
 #   rexo jump                                                choose an agent to go to
 #   rexo next                                                go to the agent that needs you
 #   rexo finish [AGENT|TEAM] [--keep-worktree | --ask]       close an agent or team (and its worktrees)
+#   rexo resume [AGENT|TEAM]                                 reopen a closed agent or team, resuming its
+#                                                            conversations (asks which, if not given)
+#   rexo resume --list                                       the closed agents and teams resume can reopen
+#   rexo resume --dry-run AGENT|TEAM                         which conversation each member would resume
 #   rexo worktree [--base REF] [--name NAME] [--agent AGENT|TEAM] DIR
 #                                                            give an agent or team (from its pane, or
 #                                                            --agent) a worktree of the repo at DIR, or
@@ -34,7 +38,7 @@ done
 root=$(cd "$(dirname "$self")/.." && pwd -P)
 
 usage() {
-  sed -n '2,22p' "$self" | sed 's/^# \{0,1\}//'
+  sed -n '2,26p' "$self" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -257,6 +261,50 @@ case $cmd in
           "its \(.worktrees) worktrees, kept their branches:"
           + ([.branches[] | "\n  \(.branch) in \(.repo)"] | join(""))
         else "its worktree, kept branch \(.branch)" end'
+    if [ "${REXO_HOLD:-}" = 1 ]; then sleep 1; fi
+    ;;
+
+  resume)
+    list="" id="" dry=false
+    for a in "$@"; do
+      case $a in
+        --list|-l) list=1 ;;
+        --dry-run|-n) dry=true ;;
+        -*) die "resume: unknown option $a" ;;
+        *) id=$a ;;
+      esac
+    done
+    if [ -n "$list" ]; then
+      rex do agent_resumable | jq -r '
+        def cut($n): if length > $n then .[0:$n - 1] + "…" else . end;
+        def plural($n; $word): "\($n) \($word)" + (if $n == 1 then "" else "s" end);
+        if (.agents | length) == 0 then "Nothing to resume: every agent and team is open or finished."
+        else .agents[] |
+          "\(if .team then "team " else "agent" end)  \(.slug)  \(.repo | split("/") | last)  \((.created_at // "")[0:10])"
+          + (if .extra_worktrees > 0 then "  +\(plural(.extra_worktrees; "worktree")) in other repos" else "" end)
+          + "\n       \(.title | cut(100))"
+          + (if .resumable then "" else "\n       NOT RESUMABLE: its worktree is gone. rexo finish \(.slug) forgets it." end)
+        end'
+      exit 0
+    fi
+    if [ -z "$id" ]; then
+      [ -t 0 ] || die "resume: name the agent or team, e.g. rexo resume fix-login (rexo resume --list shows them)"
+      id=$(rex do agent_resumable | jq -r '
+        def cut($n): if length > $n then .[0:$n - 1] + "…" else . end;
+        .agents[] | select(.resumable)
+        | "\(.slug)\t\(.slug)\(if .team then " (team)" else "" end)  \(.repo | split("/") | last)  \(.title | cut(50))"' |
+        menu "Resume which agent or team?") || cancelled $?
+    fi
+    out=$(rex do agent_resume --args "$(jq -n --arg id "$id" --argjson dry "$dry" '{id: $id, dry_run: $dry}')")
+    printf '%s\n' "$out" | jq -r '
+      (if .dry_run then ["would resume", "would start"] else ["resumed", "started"] end) as [$did, $start]
+      | "\($did) \(if .team then "team " else "" end)\(.slug)"
+        + ([.members[] | "\n  \(.role // "agent"): "
+            + if .resumed then "conversation \(.session)" else "no saved conversation, \($start) fresh" end]
+           | join(""))'
+    if [ "$(printf '%s\n' "$out" | jq -r '.other_session')" = true ]; then
+      switch_to "$(printf '%s\n' "$out" | jq -r '.session_id')"
+    fi
     if [ "${REXO_HOLD:-}" = 1 ]; then sleep 1; fi
     ;;
 

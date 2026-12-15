@@ -24,8 +24,7 @@ local agents = require("orchestrator.agents")
 
 local team = settings.team
 
--- In layout order: top left, top right, bottom left, bottom right.
-local ROLES = { "master", "implementer", "tester", "reviewer" }
+local ROLES = agents.ROLES
 local HUB = "master"
 
 rex.action{
@@ -41,28 +40,20 @@ rex.action{
 
     local name, branch, dir, base = agents.add_worktree(repo, task, args.base, team.branch_prefix)
 
-    local panes = {}
-    for _, role in ipairs(ROLES) do
+    local layout = agents.team_layout(dir, function(role)
       local vars = { role = role, team = name, worktree = dir, branch = branch, base = base, repo = repo }
       local prompt = agents.fill(team.prompts.shared .. "\n\n" .. team.prompts[role], vars)
       -- The session name, prompt file and allowed tools (`rexo tell`) come
-      -- from agents.lua, which also rebuilds this line for /restart.
-      local line = agents.claude_command_line{
+      -- from agents.lua, which also rebuilds this line for /restart and
+      -- agent_resume.
+      return agents.claude_command_line{
         dir = dir,
         slug = name,
         role = role,
         prompt = prompt,
         task = (role == HUB) and task or nil,
       }
-      panes[role] = rex.layout.block{
-        flavor = util.SHELL,
-        label = role,
-        options = { cwd = dir, initial_input = line .. "\r" },
-      }
-    end
-    local layout = rex.layout.vertical(0.5,
-      rex.layout.horizontal(0.5, panes.master, panes.implementer),
-      rex.layout.horizontal(0.5, panes.tester, panes.reviewer))
+    end)
 
     local focus = team.focus
     if args.focus ~= nil then focus = args.focus end

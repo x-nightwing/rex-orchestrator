@@ -68,6 +68,8 @@ rexo dash                                          # live board (also a tab in t
 rexo finish fix-the-flaky-login-redirect-test      # close tab, remove worktree, keep branch
 rexo finish fix-the-flaky-login-redirect-test --keep-worktree
 rexo finish                                        # menu, then asks about the worktree
+rexo resume --list                                 # closed agents and teams that can be reopened
+rexo resume fix-the-flaky-login-redirect-test      # reopen its tab and resume its conversation
 ```
 
 When an agent is in another session, `rexo jump` / `rexo ws` can switch the app to it only
@@ -107,6 +109,26 @@ trusts the whole repository, so later worktrees of that repo don't ask again.
 
 `finish` refuses to remove a worktree that has uncommitted changes, and it never deletes the
 branch. Merge or delete branches yourself.
+
+### Resume a closed agent or team
+
+Closing an agent's or team's tab doesn't finish it: its worktree and record stay, and its state
+is `closed`. Reopen it with `rexo resume`:
+
+```sh
+rexo resume --list                                 # what can be reopened, newest first
+rexo resume add-rate-limiting-to-login             # reopen it
+rexo resume                                        # menu
+rexo resume --dry-run add-rate-limiting-to-login   # which conversation each member would resume
+```
+
+It opens the tab again in Development Teams, with the same panes, and starts each member's
+Claude the way `/restart` does (its role prompt, model and allowed tools) with `--resume`.
+Each member resumes the newest conversation saved under its name (`<role>@<slug>`, or the
+slug for a solo agent) in the worktree, skipping any that hold only commands such as `/clear`
+or `/restart`. A member with no saved conversation, say a tester that never got any work,
+starts fresh, and `rexo resume` says so. Agents and teams whose worktree is gone can't be
+resumed; `rexo finish` forgets them. It's also in the palette as "Agent: Resume…".
 
 ### Work in another repository
 
@@ -253,7 +275,8 @@ config/                     linked to ~/.config/rex
   orchestrator/
     settings.lua            agent runner settings
     agents.lua              agent_new, agent_status, agent_jump, agent_next, agent_finish,
-                            agent_worktree, agent_relaunch_command
+                            agent_worktree, agent_resume, agent_resumable,
+                            agent_relaunch_command
     teams.lua               team_new, team_tell
     workspaces.lua          workspace_open
     util.lua                shared helpers
